@@ -281,3 +281,23 @@ La guía explica el orden de creación desde la consola, el bootstrap en `us-eas
 Las pruebas focalizadas aprobaron **9/9** casos y la suite CDK/Lambda completa aprobó **170/170**. La síntesis offline produjo únicamente `EnergySharkProd-Sagas`; el escaneo de secretos y `git diff --check` también fueron correctos. Access Analyzer, Policy Simulator, bootstrap y deploy quedaron expresamente como validaciones manuales posteriores y no se realizaron llamadas a AWS.
 
 Los documentos quedaron en la PR Backend **#145**, commit `831b4a8`, todavía dirigida a `develop` al momento de registrar esta entrada.
+
+---
+
+# Recuperación del egress inicial de security groups
+
+### Prompt relevante
+
+> "El segundo despliegue de EnergySharkProd-Sagas terminó en CREATE_FAILED utilizando --disable-rollback. CloudFormation no puede ejecutar RevokeSecurityGroupEgress sobre los dos security groups recién creados porque CfnExecution exige ResourceTag y las etiquetas todavía no existen. Corrige el permiso con el menor alcance posible, revisa CfnExecution y BootstrapBoundary, agrega ListStackResources, pruebas y un procedimiento seguro de recuperación mediante Retry."
+
+### Resumen de la respuesta y utilidad
+
+Se reprodujo la incompatibilidad entre el orden de aprovisionamiento de CloudFormation y la política IAM: EC2 crea cada security group con una regla de salida abierta, CloudFormation intenta revocarla y las etiquetas del recurso todavía no son observables. Por eso la condición `aws:ResourceTag` impedía completar la creación aunque la VPC y los grupos fueran los correctos.
+
+La corrección separó únicamente `RevokeSecurityGroupEgress` del bloque de mutaciones etiquetadas. La transición inicial quedó limitada al ARN de security groups de la cuenta y región del proyecto, a la VPC productiva exacta y a solicitudes realizadas vía un servicio AWS. `AuthorizeSecurityGroupIngress/Egress`, `DeleteSecurityGroup` y las demás mutaciones conservaron las restricciones por tags. La permissions boundary ya permitía esa revocación dentro de la VPC y se añadió `cloudformation:ListStackResources` con alcance exclusivo sobre `EnergySharkProd-Sagas`.
+
+La documentación oficial confirmó que CloudFormation no es compatible con exigir tags para crear security groups de esta forma y que un stack preservado en `CREATE_FAILED` puede continuar con **Retry** cuando la plantilla no necesita cambios y el problema fue únicamente de permisos. Por ello el procedimiento recomendado es publicar nuevas versiones predeterminadas de CfnExecution y BootstrapBoundary, revisar que no existan otros errores y usar Retry sin modificar manualmente los SG ni ejecutar otro deploy.
+
+La validación aprobó **15/15 pruebas IAM focalizadas** y **176/176 pruebas CDK/Lambda**. También pasaron la síntesis offline exclusiva de `EnergySharkProd-Sagas` en `us-east-2` y `git diff --check`. Ambas policies permanecieron bajo el límite de tamaño IAM. No se realizaron cambios en AWS ni EC2.
+
+El cambio quedó en la PR Backend **#149**, commit `c8b38e0`, dirigida a `develop` y pendiente de revisión al registrar esta entrada.

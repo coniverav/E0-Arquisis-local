@@ -204,6 +204,16 @@ las tres claves propias, sus valores deben ser exactamente los del proyecto.
 El prefijo `aws:` está reservado y no puede ser creado, cambiado ni eliminado
 por el usuario.
 
+La permissions boundary no repite `ec2:CreateAction=CreateSecurityGroup`.
+Esa clave está diseñada para el etiquetado evaluado como parte de una acción de
+creación, no para condicionar un `CreateTags` posterior. `StringEqualsIfExists`
+solo acepta una clave ausente o coincidente. En el despliegue, CfnExecution
+autorizó el mismo recurso y VPC mientras la boundary lo denegó, por lo que esta
+fue la condición que no coincidió; el valor exacto recibido requiere decodificar
+el mensaje de autorización. La boundary limita estas acciones al ARN de SG y a
+la VPC productiva; CfnExecution conserva las restricciones de claves, valores,
+fase y acceso reenviado.
+
 Antes del etiquetado, `RevokeSecurityGroupEgress` y `DeleteSecurityGroup` solo
 se autorizan sobre un SG de la VPC productiva, mediante acceso reenviado de un
 servicio AWS y cuando falta la etiqueta reservada
@@ -212,6 +222,14 @@ fallido. Después del etiquetado, autorizar o revocar reglas, borrar tags o el
 grupo exige `aws:cloudformation:stack-name=EnergySharkProd-Sagas`. La boundary
 mantiene el mismo límite de VPC; la política efectiva es la intersección de
 ambos documentos.
+
+| Operación y fase | CfnExecution | Boundary | Resultado efectivo |
+| --- | --- | --- | --- |
+| Crear SG | Cuenta/región y VPC exacta | Mismo recurso y VPC | Permitido solo en la VPC productiva. |
+| `CreateTags` posterior, lote parcial válido | Claves y valores permitidos, VPC exacta | SG y VPC exactos, sin condicionar `CreateAction` | Permitido. |
+| Revocar egress o borrar antes de tags | Sin stack tag, VPC exacta y `ViaAWSService=true` | SG y VPC exactos | Permitido para recuperación. |
+| Operar reglas o borrar después de tags | Stack tag `EnergySharkProd-Sagas` y VPC exacta | SG y VPC exactos | Permitido. |
+| SG de otro stack o VPC | Denegado por tag o VPC | Denegado fuera de la VPC | Denegado. |
 
 Referencias: [autorización EC2 por acción y recurso](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html),
 [etiquetado durante creación](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/supported-iam-actions-tagging.html)
@@ -239,6 +257,28 @@ No se agregó `DescribeSecurityGroupRules` ni permisos Lambda adicionales: no
 son requeridos por los recursos sintetizados ni existe un error real que los
 justifique. Cualquier acción nueva debe surgir de Events/CloudTrail y revisarse
 contra ambas políticas antes de concederla.
+
+La eliminación de `ec2:CreateAction` en la boundary afecta a los cinco roles
+solo como límite máximo: una boundary no concede acciones. Los roles de file e
+image publishing, lookup y deploy no poseen permisos EC2 en sus políticas del
+template estándar; únicamente CfnExecution puede ejercer estas acciones por su
+política de identidad. Se mantiene el alcance a SG de esta cuenta/región y a la
+VPC productiva.
+
+### Obtener el contexto de una denegación
+
+Si Events incluye `Encoded authorization failure message`, un administrador
+con `sts:DecodeAuthorizationMessage` puede inspeccionar las claves evaluadas:
+
+```bash
+aws sts decode-authorization-message --profile <perfil-admin> \
+  --encoded-message '<mensaje>' --query DecodedMessage --output text
+```
+
+Si no existe mensaje codificado, consultar CloudTrail por `CreateTags` y cruzar
+`requestID`, SG y hora del evento. `requestParameters` confirma recursos y tags,
+pero no siempre incluye todas las claves internas de autorización; el mensaje
+decodificado es la fuente preferida para comprobar `ec2:CreateAction`.
 
 ## Riesgos y revisión manual
 

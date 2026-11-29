@@ -250,9 +250,6 @@
       ],
       "Resource": "arn:aws:ec2:us-east-2:521294961974:security-group/*",
       "Condition": {
-        "StringEqualsIfExists": {
-          "ec2:CreateAction": "CreateSecurityGroup"
-        },
         "ArnEquals": {
           "ec2:Vpc": "arn:aws:ec2:us-east-2:521294961974:vpc/vpc-0e7ee77fd065bea62"
         }

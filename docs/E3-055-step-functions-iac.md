@@ -112,24 +112,24 @@ fallido.
 
 No borrar el stack ni editar o eliminar manualmente los dos security groups.
 Primero se publica una nueva versión predeterminada de
-`EnergySharkSagasCfnExecution-us-east-2`; la boundary actual ya contiene las
-acciones y el límite de VPC necesarios. Verificar que el rol `cfn-exec` conserva
-ambas políticas, que los dos SG siguen vacíos y sin tags, y guardar Events como
-evidencia.
+`EnergySharkCdkBootstrapBoundary-us-east-2`; CfnExecution ya fue actualizado y
+autorizó empíricamente el `CreateTags` actual. Verificar que el rol `cfn-exec`
+conserva ambas políticas, que los dos SG siguen vacíos y sin tags, y guardar
+Events como evidencia.
 
 En una ventana autorizada, la política se actualiza creando una versión
 administrada nueva; no se reemplaza ni se separa del rol:
 
 ```bash
 aws iam create-policy-version \
-  --policy-arn arn:aws:iam::521294961974:policy/EnergySharkSagasCfnExecution-us-east-2 \
-  --policy-document file://infra/cdk/iam/EnergySharkSagasCfnExecution-us-east-2.json \
+  --policy-arn arn:aws:iam::521294961974:policy/EnergySharkCdkBootstrapBoundary-us-east-2 \
+  --policy-document file://infra/cdk/iam/EnergySharkCdkBootstrapBoundary-us-east-2.json \
   --set-as-default
 ```
 
 Si ya existen cinco versiones, listar y eliminar primero únicamente una versión
-antigua que no sea la predeterminada. No publicar una boundary nueva: su versión
-actual ya permite la intersección requerida.
+antigua que no sea la predeterminada. No publicar otra versión de CfnExecution:
+sus condiciones actuales son las que deben seguir restringiendo la intersección.
 
 En este despliegue **Retry no es la vía recomendada**: ya produjo un error
 interno sobre un `Fn::GetAtt` inexistente aunque la plantilla local y la
@@ -149,7 +149,9 @@ aws cloudformation execute-change-set --region us-east-2 \
 CloudFormation conoce los identificadores físicos de los grupos y la política
 actualizada permite `DeleteSecurityGroup` durante la fase sin tags. Por tanto,
 puede crear los reemplazos y retirar directamente
-`sg-0dc82c4a127f160c7` y `sg-02ece92a593a3f665`; no se requiere borrado manual.
+`sg-077a7ab67cff12560` y `sg-022c1f3241faac14e`; no se requiere borrado manual.
+La recuperación anterior ya comprobó que CloudFormation puede eliminar grupos
+fallidos sin tags con estos permisos.
 Si el change set cambia, si aparece una dependencia inesperada o si la
 eliminación falla, detenerse y revisar Events antes de intervenir recursos.
 Mantener `--disable-rollback`, los feature flags apagados y la termination

@@ -409,19 +409,16 @@ class IamPolicyDocumentsTest(unittest.TestCase):
         execution = self.policies["execution"]["Statement"]
         boundary = self.policies["boundary"]["Statement"]
 
-        execution_create = [
+        execution_create, = (
             statement
             for statement in execution
             if as_list(statement["Action"]) == ["ec2:CreateSecurityGroup"]
-        ]
-        self.assertEqual(len(execution_create), 2)
+        )
         self.assertEqual(
-            {statement["Resource"] for statement in execution_create},
+            set(execution_create["Resource"]),
             {PRODUCTION_VPC_ARN, SECURITY_GROUP_ARN},
         )
-        self.assertTrue(
-            all("Condition" not in statement for statement in execution_create)
-        )
+        self.assertNotIn("Condition", execution_create)
 
         create_tags, = (
             statement
@@ -447,6 +444,10 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             statement
             for statement in execution
             if "ec2:DeleteSecurityGroup" in as_list(statement["Action"])
+        )
+        self.assertNotIn(
+            "ec2:RevokeSecurityGroupEgress",
+            as_list(mutation["Action"]),
         )
         self.assertEqual(mutation["Resource"], SECURITY_GROUP_ARN)
         self.assertEqual(
@@ -484,6 +485,59 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             ],
             "CreateSecurityGroup",
         )
+
+    def test_initial_default_egress_can_be_revoked_before_security_group_tags(self) -> None:
+        execution_revoke, = (
+            statement
+            for statement in self.policies["execution"]["Statement"]
+            if as_list(statement["Action"]) == ["ec2:RevokeSecurityGroupEgress"]
+        )
+        self.assertEqual(execution_revoke["Resource"], SECURITY_GROUP_ARN)
+        self.assertEqual(
+            execution_revoke["Condition"]["ArnEquals"]["ec2:Vpc"],
+            PRODUCTION_VPC_ARN,
+        )
+        self.assertEqual(
+            execution_revoke["Condition"]["Bool"]["aws:ViaAWSService"],
+            "true",
+        )
+        self.assertFalse(
+            any(
+                "ResourceTag" in key
+                for operator in execution_revoke["Condition"].values()
+                for key in operator
+            )
+        )
+
+        boundary_revoke = [
+            statement
+            for statement in self.policies["boundary"]["Statement"]
+            if "ec2:RevokeSecurityGroupEgress" in as_list(statement["Action"])
+        ]
+        self.assertEqual(len(boundary_revoke), 1)
+        statement, = boundary_revoke
+        self.assertEqual(statement["Resource"], SECURITY_GROUP_ARN)
+        self.assertEqual(
+            statement["Condition"]["ArnEquals"]["ec2:Vpc"],
+            PRODUCTION_VPC_ARN,
+        )
+        self.assertFalse(
+            any(
+                "ResourceTag" in key
+                for operator in statement["Condition"].values()
+                for key in operator
+            )
+        )
+
+    def test_boundary_lists_resources_only_for_sagas_stack(self) -> None:
+        matching = [
+            statement
+            for statement in self.policies["boundary"]["Statement"]
+            if "cloudformation:ListStackResources"
+            in as_list(statement["Action"])
+        ]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["Resource"], STACK_ARN)
 
     def test_boundary_does_not_allow_other_stack_or_bootstrap_mutation(self) -> None:
         rendered = json.dumps(self.policies["boundary"])

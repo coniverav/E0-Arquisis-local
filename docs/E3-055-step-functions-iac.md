@@ -107,3 +107,22 @@ exista un recurso administrable. Si la consulta por los dos nombres exactos no
 encuentra secretos, no requieren limpieza. Cualquier borrado de log groups
 retenidos es una acción manual posterior, usando la lista exacta del intento
 fallido.
+
+### Recuperación de un despliegue preservado en CREATE_FAILED
+
+Si el despliegue se ejecutó con `--disable-rollback` y solo falló la revocación
+del egress inicial de los security groups, no se debe borrar el stack ni editar
+los grupos manualmente. Primero se publican como versiones predeterminadas las
+policies actualizadas `EnergySharkSagasCfnExecution-us-east-2` y
+`EnergySharkCdkBootstrapBoundary-us-east-2`. Luego se verifica que el stack
+siga en `CREATE_FAILED`, que los dos SG físicos pertenezcan a la VPC productiva
+y que no haya otro error pendiente en Events.
+
+CloudFormation permite usar **Retry** sobre un create preservado cuando la
+plantilla no necesita cambios y el defecto fue exclusivamente de permisos. La
+operación reintenta los recursos fallidos y conserva los que están en
+`CREATE_COMPLETE`; por lo tanto, se usa la plantilla y parámetros ya
+desplegados, sin ejecutar un nuevo `cdk deploy`. Si aparece un error distinto,
+se detiene el procedimiento y se vuelve a auditar antes de escoger Update o
+Rollback. Referencia: [opciones de fallo de
+CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-failure-options.html).

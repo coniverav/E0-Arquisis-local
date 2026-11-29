@@ -425,26 +425,31 @@ class SagasStack(Stack):
                 )
             )
 
+        function_options = {
+            "description": f"Adaptador de tarea de saga: {task.task_name}",
+            "architecture": lambda_.Architecture.X86_64,
+            "code": lambda_.DockerImageCode.from_image_asset(
+                str(source), platform=ecr_assets.Platform.LINUX_AMD64,
+            ),
+            "role": role,
+            "log_group": log_group,
+            "timeout": Duration.seconds(self.settings.lambda_timeout_seconds),
+            "memory_size": self.settings.lambda_memory_mb,
+            "environment": environment,
+            "vpc": self._vpc,
+            "vpc_subnets": ec2.SubnetSelection(subnets=[self._lambda_subnet]),
+            "security_groups": [self.lambda_security_group],
+            "allow_public_subnet": True,
+        }
+        if self.settings.lambda_reserved_concurrency is not None:
+            function_options["reserved_concurrent_executions"] = (
+                self.settings.lambda_reserved_concurrency
+            )
+
         function = lambda_.DockerImageFunction(
             self,
             f"{construct_name}Function",
-            description=f"Adaptador de tarea de saga: {task.task_name}",
-            architecture=lambda_.Architecture.X86_64,
-            code=lambda_.DockerImageCode.from_image_asset(
-                str(source), platform=ecr_assets.Platform.LINUX_AMD64,
-            ),
-            role=role,
-            log_group=log_group,
-            timeout=Duration.seconds(self.settings.lambda_timeout_seconds),
-            memory_size=self.settings.lambda_memory_mb,
-            reserved_concurrent_executions=(
-                self.settings.lambda_reserved_concurrency
-            ),
-            environment=environment,
-            vpc=self._vpc,
-            vpc_subnets=ec2.SubnetSelection(subnets=[self._lambda_subnet]),
-            security_groups=[self.lambda_security_group],
-            allow_public_subnet=True,
+            **function_options,
         )
         function.node.add_dependency(log_group)
         return function

@@ -79,7 +79,7 @@ class DeploymentSettings:
     buyer_saga_timeout_seconds: int
     lambda_timeout_seconds: int
     lambda_memory_mb: int
-    lambda_reserved_concurrency: int
+    lambda_reserved_concurrency: int | None
     log_retention_days: int
     infrastructure: InfrastructureSettings
 
@@ -109,6 +109,15 @@ def load_settings(app: cdk.App) -> DeploymentSettings:
         value = int(environment_config.get(name, default))
         if value <= 0:
             raise ValueError(f"{name} debe ser mayor que cero")
+        return value
+
+    def optional_positive_int(name: str) -> int | None:
+        raw_value = environment_config.get(name)
+        if raw_value is None:
+            return None
+        value = int(raw_value)
+        if value <= 0:
+            raise ValueError(f"{name} debe ser mayor que cero cuando se configura")
         return value
 
     def text(name: str, default: str | None) -> str | None:
@@ -147,9 +156,8 @@ def load_settings(app: cdk.App) -> DeploymentSettings:
         ),
         lambda_timeout_seconds=positive_int("lambdaTimeoutSeconds", 25),
         lambda_memory_mb=positive_int("lambdaMemoryMb", 256),
-        lambda_reserved_concurrency=positive_int(
+        lambda_reserved_concurrency=optional_positive_int(
             "lambdaReservedConcurrency",
-            2,
         ),
         log_retention_days=positive_int("logRetentionDays", 30),
         infrastructure=InfrastructureSettings(

@@ -35,6 +35,28 @@ de Wallet acepta `baseUrl`, `apiKey`, `jwksUrl` e `issuer`; `baseUrl` conserva
 ruta privada fuera del repositorio y se cargan con `put-secret-value` usando los
 ARN de los outputs, sin escribir su contenido en la línea de comandos.
 
+## Operación del proxy HTTPS
+
+En el primer arranque productivo, Squid permitió únicamente Wallet, Secrets
+Manager y Step Functions y rechazó otros destinos, pero quedó `unhealthy`: la
+imagen fijada no contiene `pebble`. También aparecieron advertencias al abrir
+`cache_log` y al iniciar el auxiliar ICMP. Los `tmpfs` de Compose reemplazaban
+los directorios de la imagen por montajes `root:root`, aunque Squid opera como
+UID/GID 13.
+
+El servicio se ejecuta explícitamente como `13:13` y sus tres `tmpfs` conservan
+esa propiedad. El healthcheck valida la configuración con `squid -k check` y
+abre el puerto local 3128 mediante `/dev/tcp`; no depende de Internet ni de
+herramientas ausentes. `pinger_enable off` evita solicitar `NET_RAW`, innecesario
+para el proxy CONNECT. Se mantienen `read_only`, `no-new-privileges`, la
+allowlist cerrada y el log operacional en `stderr`.
+
+La corrección se reprodujo con el digest productivo y las mismas restricciones:
+el contenedor quedó healthy, los tres destinos autorizados respondieron CONNECT
+200, `example.com` respondió 403 y el consumo observado fue cercano a 14 MiB.
+Estos son resultados locales; la salud y el consumo deben volver a medirse en
+EC2 después de recrear exclusivamente `saga-https-proxy`.
+
 ## Validación local
 
 ```bash

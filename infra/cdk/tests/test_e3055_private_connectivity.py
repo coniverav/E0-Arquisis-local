@@ -103,6 +103,33 @@ class PrivateProxyConfigurationTest(unittest.TestCase):
         self.assertIn("http_access deny all", config)
         self.assertNotIn("http_access allow all", config)
         self.assertIn("access_log none", config)
+        self.assertIn("cache_log /dev/stderr", config)
+        self.assertIn("pinger_enable off", config)
+
+    def test_squid_runtime_uses_available_local_health_tools(self) -> None:
+        compose_path = REPOSITORY_ROOT / "docker-compose.prod.yml"
+        compose = compose_path.read_text(encoding="utf-8")
+        proxy = compose.split("  saga-https-proxy:", 1)[1].split(
+            "\n  migrate:",
+            1,
+        )[0]
+
+        self.assertIn('user: "13:13"', proxy)
+        self.assertIn("read_only: true", proxy)
+        self.assertIn("no-new-privileges:true", proxy)
+        for mount in (
+            "/run:uid=13,gid=13,mode=0750",
+            "/var/log/squid:uid=13,gid=13,mode=0750",
+            "/var/spool/squid:uid=13,gid=13,mode=0750",
+        ):
+            self.assertIn(mount, proxy)
+        self.assertIn("- CMD", proxy)
+        self.assertIn("- /usr/bin/bash", proxy)
+        self.assertIn("/usr/sbin/squid -k check", proxy)
+        self.assertIn("/dev/tcp/127.0.0.1/3128", proxy)
+        self.assertNotIn("pebble", proxy)
+        for external in ("wallet", "amazonaws", "curl", "wget"):
+            self.assertNotIn(external, proxy.split("healthcheck:", 1)[1])
 
     def test_compose_binds_proxies_to_configured_private_ip(self) -> None:
         compose = (REPOSITORY_ROOT / "docker-compose.prod.yml").read_text(

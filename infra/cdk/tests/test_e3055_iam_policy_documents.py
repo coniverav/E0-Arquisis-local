@@ -38,6 +38,16 @@ SAMPLE_PROFILE_ARN = (
 SAMPLE_STATE_MACHINE_ARN = (
     f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:EnergySharkProd-Sagas-Test"
 )
+PRODUCTION_STATE_MACHINE_ARNS = {
+    "SellerStateMachine": (
+        f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:"
+        "EnergySharkProd-Sagas-Seller"
+    ),
+    "BuyerStateMachine": (
+        f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:"
+        "EnergySharkProd-Sagas-Buyer"
+    ),
+}
 REQUIRED_TAGS = {
     "Project": "EnergyShark",
     "Environment": "prod",
@@ -334,26 +344,26 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             13,
         )
 
-        pending_counts = {
-            "AWS::Lambda::Function": 13,
-            "AWS::StepFunctions::StateMachine": 2,
-            "AWS::StepFunctions::StateMachineAlias": 2,
-            "AWS::StepFunctions::StateMachineVersion": 2,
-            "AWS::EC2::SecurityGroupEgress": 2,
-            "AWS::EC2::SecurityGroupIngress": 2,
-            "AWS::IAM::InstanceProfile": 1,
+        remaining_resources = {
+            "SellerStateMachine": "AWS::StepFunctions::StateMachine",
+            "SellerStateMachineVersion": (
+                "AWS::StepFunctions::StateMachineVersion"
+            ),
+            "SellerStateMachineAlias": "AWS::StepFunctions::StateMachineAlias",
+            "BuyerStateMachine": "AWS::StepFunctions::StateMachine",
+            "BuyerStateMachineVersion": "AWS::StepFunctions::StateMachineVersion",
+            "BuyerStateMachineAlias": "AWS::StepFunctions::StateMachineAlias",
+            "ConnectorSagaRoleDefaultPolicyDF593B69": "AWS::IAM::Policy",
+            "ConnectorSagaInstanceProfile": "AWS::IAM::InstanceProfile",
         }
-        self.assertEqual(sum(pending_counts.values()) + 3, 27)
-        for resource_type, count in pending_counts.items():
+        self.assertEqual(len(remaining_resources), 8)
+        for logical_id, resource_type in remaining_resources.items():
             self.assertEqual(
-                sum(
-                    resource["Type"] == resource_type
-                    for resource in template["Resources"].values()
-                ),
-                count,
+                template["Resources"][logical_id]["Type"],
                 resource_type,
             )
-        pending_policy_prefixes = {
+
+        state_machine_policy_prefixes = {
             "SellerStateMachineRoleDefaultPolicy",
             "BuyerStateMachineRoleDefaultPolicy",
             "ConnectorSagaRoleDefaultPolicy",
@@ -361,14 +371,14 @@ class IamPolicyDocumentsTest(unittest.TestCase):
         self.assertEqual(
             {
                 prefix
-                for prefix in pending_policy_prefixes
+                for prefix in state_machine_policy_prefixes
                 if any(
                     logical_id.startswith(prefix)
                     and resource["Type"] == "AWS::IAM::Policy"
                     for logical_id, resource in template["Resources"].items()
                 )
             },
-            pending_policy_prefixes,
+            state_machine_policy_prefixes,
         )
         instance_profile, = (
             resource
@@ -409,6 +419,98 @@ class IamPolicyDocumentsTest(unittest.TestCase):
         for resource in secrets.values():
             self.assertEqual(resource["DeletionPolicy"], "Retain")
             self.assertEqual(resource["UpdateReplacePolicy"], "Retain")
+
+    def test_state_machine_names_match_effective_iam_scope(self) -> None:
+        _, stacks = build_app(
+            {
+                "environment": "prod",
+                "deploymentScope": "sagas",
+                "environments": {
+                    "prod": {"stackPrefix": "EnergySharkProd"},
+                },
+            }
+        )
+        resources = Template.from_stack(stacks.sagas).to_json()["Resources"]
+        machines = {
+            logical_id: resource
+            for logical_id, resource in resources.items()
+            if resource["Type"] == "AWS::StepFunctions::StateMachine"
+        }
+        self.assertEqual(set(machines), set(PRODUCTION_STATE_MACHINE_ARNS))
+
+        execution = self.policies["execution"]
+        boundary = self.policies["boundary"]
+        request_tags = {
+            f"aws:RequestTag/{key}": value
+            for key, value in REQUIRED_TAGS.items()
+        }
+        lifecycle_actions = {
+            "states:CreateStateMachineAlias",
+            "states:DeleteStateMachine",
+            "states:DeleteStateMachineAlias",
+            "states:DeleteStateMachineVersion",
+            "states:DescribeStateMachine",
+            "states:DescribeStateMachineAlias",
+            "states:ListStateMachineAliases",
+            "states:ListStateMachineVersions",
+            "states:ListTagsForResource",
+            "states:PublishStateMachineVersion",
+            "states:TagResource",
+            "states:UntagResource",
+            "states:UpdateStateMachine",
+            "states:UpdateStateMachineAlias",
+        }
+        for logical_id, arn in PRODUCTION_STATE_MACHINE_ARNS.items():
+            properties = machines[logical_id]["Properties"]
+            self.assertEqual(
+                properties["StateMachineName"],
+                arn.rsplit(":", 1)[-1],
+            )
+            self.assertTrue(
+                effectively_allows(
+                    execution,
+                    boundary,
+                    "states:CreateStateMachine",
+                    arn,
+                    request_tags,
+                )
+            )
+            for action in lifecycle_actions:
+                self.assertTrue(
+                    effectively_allows(execution, boundary, action, arn, {}),
+                    f"{logical_id}: {action}",
+                )
+            # AWS agrega el calificador de versión o alias al ARN base.
+            for qualifier in ("1", "live"):
+                qualified_arn = f"{arn}:{qualifier}"
+                self.assertTrue(
+                    effectively_allows(
+                        execution,
+                        boundary,
+                        "states:DescribeStateMachine",
+                        qualified_arn,
+                        {},
+                    ),
+                    qualified_arn,
+                )
+
+        for generated_name in (
+            "SellerStateMachine-JGRKAjWiJDSA",
+            "BuyerStateMachine-wHBeRoAQfQdg",
+        ):
+            generated_arn = (
+                f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:"
+                f"{generated_name}"
+            )
+            self.assertFalse(
+                effectively_allows(
+                    execution,
+                    boundary,
+                    "states:CreateStateMachine",
+                    generated_arn,
+                    request_tags,
+                )
+            )
 
     def test_execution_policy_covers_resource_lifecycle_and_rollback(self) -> None:
         required_by_resource = {

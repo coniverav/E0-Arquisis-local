@@ -203,5 +203,37 @@ otra intervención. Tras completar, validar métricas de throttling, conectivida
 privada, deadlines y ausencia de reservas locales vencidas antes de habilitar
 cada rol por separado.
 
+### Recuperación tras el fallo de creación de las máquinas
+
+Las máquinas usan nombres deterministas por ambiente. En producción son
+`EnergySharkProd-Sagas-Seller` y `EnergySharkProd-Sagas-Buyer`, compatibles con
+el prefijo ya autorizado en CfnExecution y BootstrapBoundary. AWS autoriza la
+publicación de versiones y gestión de aliases sobre el ARN de la máquina base;
+sus ARN calificados agregan `:N` o `:live`. No se requiere actualizar IAM.
+
+Si el stack conserva 68 recursos `CREATE_COMPLETE`, dos máquinas
+`CREATE_FAILED` y seis recursos pendientes, crear otro change set explícito con
+la plantilla y parámetros actuales. La comparación contra `42ed028` debe
+mostrar los mismos 76 logical IDs y cambios únicamente en `StateMachineName` de
+`SellerStateMachine` y `BuyerStateMachine`. No ejecutar el change set si
+reemplaza cualquiera de los 68 recursos completos.
+
+CloudFormation puede crear directamente las dos máquinas fallidas con los
+nombres corregidos y continuar con sus versiones, aliases, la política de
+Connector y el instance profile pendientes. No borrar recursos manualmente.
+Mantener termination protection, `--disable-rollback` y los feature flags en
+`false`; después comprobar ambos aliases `live`, el instance profile y el
+historial de ejecución antes de habilitar un rol en forma controlada.
+
+`StateMachineName` requiere reemplazo si cambia en el futuro. Por eso la
+convención debe permanecer estable; cualquier modificación que obligue a
+reemplazar una máquina con el mismo nombre requerirá un plan explícito y no debe
+resolverse mediante una eliminación improvisada.
+
+Referencias: [recurso CloudFormation de Step
+Functions](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-stepfunctions-statemachine.html)
+y [autorización de versiones y
+aliases](https://docs.aws.amazon.com/step-functions/latest/dg/auth-version-alias.html).
+
 Referencia general: [opciones de fallo de
 CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-failure-options.html).

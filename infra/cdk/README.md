@@ -28,7 +28,7 @@ El stack `Monitoring` añade cinco alarmas (5xx, latencia p95, 4xx, estado de la
 
 El stack de sagas declara dos máquinas Standard, una versión y un alias `live` por máquina, 13 Lambdas y sus roles. Las Lambdas usan ENI en la VPC existente y un security group sin salida general: PostgreSQL y HTTPS se alcanzan únicamente mediante los proxies privados de EC2. Los handlers cubren reservas, propuestas, validación, callbacks, reconciliación y cierre. [Guía de despliegue de sagas](../../docs/E3-055-step-functions-iac.md).
 
-`dev`, `staging` y `prod` parametrizan nombres, timeout total, memoria, timeout Lambda y retención de logs. Cuenta y región provienen de `CDK_DEFAULT_ACCOUNT` y `CDK_DEFAULT_REGION`; producción activa protección contra eliminación.
+`dev`, `staging` y `prod` parametrizan nombres, timeout total, memoria, timeout Lambda y retención de logs. Las Lambdas usan por defecto la concurrencia compartida de la cuenta. `lambdaReservedConcurrency` es opcional y solo acepta un entero positivo cuando una cuota regional suficiente justifique reservar capacidad; omitirlo no genera `ReservedConcurrentExecutions` y usar cero está rechazado. Cuenta y región provienen de `CDK_DEFAULT_ACCOUNT` y `CDK_DEFAULT_REGION`; producción activa protección contra eliminación.
 
 Claves de contexto opcionales del stack E2 (todas con valor por defecto):
 

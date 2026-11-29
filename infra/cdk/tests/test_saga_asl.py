@@ -48,6 +48,32 @@ def _assert_closed_graph(test: unittest.TestCase, definition: dict) -> None:
             )
 
 
+def _assert_lambda_throttling_is_retried(
+    test: unittest.TestCase,
+    definition: dict,
+) -> None:
+    for name, state in definition["States"].items():
+        if state.get("Type") != "Task" or "lambda:invoke" not in state.get(
+            "Resource",
+            "",
+        ):
+            continue
+        throttling_retries = [
+            retry
+            for retry in state.get("Retry", [])
+            if "Lambda.TooManyRequestsException" in retry["ErrorEquals"]
+        ]
+        test.assertEqual(
+            len(throttling_retries),
+            1,
+            f"La tarea {name} debe reintentar throttling de Lambda",
+        )
+        retry = throttling_retries[0]
+        test.assertLessEqual(retry["MaxAttempts"], 4)
+        test.assertGreaterEqual(retry["IntervalSeconds"], 1)
+        test.assertGreater(retry["BackoffRate"], 1)
+
+
 class SellerSagaDefinitionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest = _load("manifest.json")
@@ -61,6 +87,9 @@ class SellerSagaDefinitionTest(unittest.TestCase):
 
     def test_seller_graph_is_closed_and_reachable(self) -> None:
         _assert_closed_graph(self, self.seller)
+
+    def test_seller_retries_lambda_throttling_with_bounded_backoff(self) -> None:
+        _assert_lambda_throttling_is_retried(self, self.seller)
 
     def test_seller_has_callbacks_timeouts_reconciliation_and_compensation(self) -> None:
         states = self.seller["States"]
@@ -117,6 +146,9 @@ class BuyerSagaDefinitionTest(unittest.TestCase):
 
     def test_buyer_graph_is_closed_and_reachable(self) -> None:
         _assert_closed_graph(self, self.buyer)
+
+    def test_buyer_retries_lambda_throttling_with_bounded_backoff(self) -> None:
+        _assert_lambda_throttling_is_retried(self, self.buyer)
 
     def test_buyer_validates_token_deadline_and_reconciles_timeout(self) -> None:
         states = self.buyer["States"]

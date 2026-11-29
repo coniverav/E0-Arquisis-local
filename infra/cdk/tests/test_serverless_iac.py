@@ -97,7 +97,7 @@ class ServerlessInfrastructureTest(unittest.TestCase):
             self.assertEqual(properties["PackageType"], "Image")
             self.assertEqual(properties["Timeout"], 20)
             self.assertEqual(properties["MemorySize"], 384)
-            self.assertEqual(properties["ReservedConcurrentExecutions"], 2)
+            self.assertNotIn("ReservedConcurrentExecutions", properties)
             variables = properties["Environment"]["Variables"]
             self.assertEqual(variables["ENERGYSHARK_ENV"], "dev")
             tasks.add(variables["SAGA_TASK"])
@@ -120,6 +120,72 @@ class ServerlessInfrastructureTest(unittest.TestCase):
         self.assertIn("seller-proposal", tasks)
         self.assertIn("buyer-acceptance", tasks)
         self.assertIn("finalize-saga", tasks)
+
+    def test_reserved_concurrency_is_optional_positive_configuration(self) -> None:
+        _, stacks = build_app(
+            {
+                "environment": "dev",
+                "deploymentScope": "sagas",
+                "environments": {
+                    "dev": {
+                        "stackPrefix": "EnergySharkDevOptIn",
+                        "lambdaReservedConcurrency": 1,
+                    }
+                },
+            }
+        )
+        resources = Template.from_stack(stacks.sagas).to_json()["Resources"]
+        self.assertEqual(set(resources), set(self.template["Resources"]))
+        functions = [
+            resource
+            for resource in resources.values()
+            if resource["Type"] == "AWS::Lambda::Function"
+        ]
+        self.assertEqual(len(functions), 13)
+        for function in functions:
+            self.assertEqual(
+                function["Properties"]["ReservedConcurrentExecutions"],
+                1,
+            )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "lambdaReservedConcurrency debe ser mayor que cero",
+        ):
+            build_app(
+                {
+                    "environment": "dev",
+                    "deploymentScope": "sagas",
+                    "environments": {
+                        "dev": {"lambdaReservedConcurrency": 0},
+                    },
+                }
+            )
+
+    def test_prod_sagas_keep_resource_count_without_reserved_concurrency(self) -> None:
+        _, stacks = build_app(
+            {
+                "environment": "prod",
+                "deploymentScope": "sagas",
+                "aws:cdk:version-reporting": True,
+                "environments": {
+                    "prod": {"stackPrefix": "EnergySharkProd"},
+                },
+            }
+        )
+        resources = Template.from_stack(stacks.sagas).to_json()["Resources"]
+        self.assertEqual(len(resources), 76)
+        functions = [
+            resource
+            for resource in resources.values()
+            if resource["Type"] == "AWS::Lambda::Function"
+        ]
+        self.assertEqual(len(functions), 13)
+        for function in functions:
+            self.assertNotIn(
+                "ReservedConcurrentExecutions",
+                function["Properties"],
+            )
 
     def test_secret_resources_have_only_generated_bootstrap_values(self) -> None:
         secrets = self.resources("AWS::SecretsManager::Secret")

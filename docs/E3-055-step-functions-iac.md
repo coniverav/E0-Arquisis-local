@@ -108,6 +108,32 @@ encuentra secretos, no requieren limpieza. Cualquier borrado de log groups
 retenidos es una acción manual posterior, usando la lista exacta del intento
 fallido.
 
+## Concurrencia de las Lambdas
+
+Las 13 funciones omiten por defecto `ReservedConcurrentExecutions` y comparten
+la concurrencia regional. Esto evita reservar 26 ejecuciones en cuentas con
+cuota reducida. No se configura cero, porque ese valor bloquearía todas las
+invocaciones. Si una cuota futura lo permite, se puede definir un entero
+positivo `lambdaReservedConcurrency` en el ambiente correspondiente de
+`cdk.json`; antes hay que comprobar la capacidad no reservada de la cuenta.
+
+La concurrencia reservada no era la garantía de serialización: la aceptación,
+idempotencia, task tokens y cupos Wallet se coordinan de forma transaccional en
+PostgreSQL. Todos los estados que invocan Lambda reintentan
+`Lambda.TooManyRequestsException` con backoff acotado; las llamadas Wallet
+mantienen su misma clave de idempotencia, el límite compartido de 120 escrituras
+por minuto y los deadlines persistidos. Con concurrencia compartida queda el
+riesgo operacional de que otras funciones de la cuenta consuman el cupo, por lo
+que deben observarse `Throttles`, `ConcurrentExecutions`, duración de sagas y
+conexiones a PostgreSQL. Con la cuota actual de diez, la presión máxima efectiva
+sobre los proxies y EC2 es menor que las 26 reservas intentadas, pero debe
+medirse durante la prueba controlada.
+
+Referencias: [concurrencia reservada de
+Lambda](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html)
+y [manejo de errores de Step
+Functions](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html).
+
 ### Recuperación del despliegue preservado en UPDATE_FAILED
 
 No borrar el stack ni editar o eliminar manualmente los dos security groups.
@@ -156,6 +182,26 @@ Si el change set cambia, si aparece una dependencia inesperada o si la
 eliminación falla, detenerse y revisar Events antes de intervenir recursos.
 Mantener `--disable-rollback`, los feature flags apagados y la termination
 protection activa mientras se completa esta recuperación.
+
+### Recuperación tras el fallo de cuota Lambda
+
+Si el stack conserva 53 recursos `CREATE_COMPLETE`, 13 funciones
+`CREATE_FAILED` y diez recursos pendientes, no hay que borrar el stack ni los
+recursos completos. Después de integrar esta plantilla, sintetizarla y crear un
+change set explícito sobre el stack existente con los mismos parámetros. Antes
+de ejecutarlo, comprobar que mantiene los 76 recursos, que las 13 funciones no
+incluyen `ReservedConcurrentExecutions` y que no reemplaza los security groups,
+secretos, roles ni log groups ya creados. CloudFormation debe reintentar la
+creación de las funciones fallidas y continuar con los diez recursos
+dependientes; no se requiere borrar Lambdas manualmente si no existe un
+identificador físico administrable.
+
+Mantener termination protection, `--disable-rollback` y los feature flags en
+`false`. Si el change set propone eliminar o reemplazar alguno de los 53
+recursos completos, no ejecutarlo. Guardar Events y revisar la causa antes de
+otra intervención. Tras completar, validar métricas de throttling, conectividad
+privada, deadlines y ausencia de reservas locales vencidas antes de habilitar
+cada rol por separado.
 
 Referencia general: [opciones de fallo de
 CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-failure-options.html).

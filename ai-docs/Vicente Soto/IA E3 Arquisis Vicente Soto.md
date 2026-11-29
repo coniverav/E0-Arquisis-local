@@ -407,3 +407,25 @@ La prueba real mostró primero que `grupo10` no tenía `lambda:GetFunction`. Se 
 Después de agregar la dependencia faltante, la segunda ejecución fue completamente exitosa: leyó ambos secretos `AWSCURRENT`, ejecutó `SELECT 1` dentro de la transacción read-only, obtuvo HTTP 200 y contrato válido para Wallet balance, y HTTP 200, contrato válido y una clave para JWKS. La segunda función también fue eliminada con confirmación `ResourceNotFoundException`. Las dos respuestas sanitizadas permanecen localmente como `lambda-connectivity-20261129T213225Z.json` y `lambda-connectivity-20261129T213505Z.json`; no se subieron al repositorio.
 
 La corrección mínima quedó en la PR Backend **#156**, commit `d3f4d07`. La regresión exige ahora `psycopg`, `psycopg-binary` y `typing-extensions` en las mismas versiones de producción, y la construcción local confirmó que `typing_extensions.py` está dentro del ZIP. No se modificaron infraestructura, permisos, migraciones, lógica de negocio ni feature flags; los siete flags continúan en `false`.
+
+---
+
+# Preparación del despliegue funcional E3
+
+### Prompt relevante
+
+> "Parte desde `origin/develop` actualizado y prepara el despliegue funcional de E3. Corrige los flags de outbox que faltan en `docker-compose.prod.yml`, audita las nueve migraciones E3 y su compatibilidad con las imágenes E2, define respaldo, orden de actualización, activación gradual y rollback, y valida todo en PostgreSQL local aislado sin tocar AWS ni producción."
+
+### Resumen de la respuesta y utilidad
+
+La revisión confirmó que el Compose productivo no entregaba `E3_CYCLE_REPORTS_OUTBOX_ENABLED` ni `E3_OWN_OFFERS_OUTBOX_ENABLED` a `master` y `master2`, aunque ambas réplicas consultan esos flags al reclamar el outbox. Se agregaron con valor predeterminado `false` y una prueba compara los siete feature flags entre Compose local, productivo y `.env.example`, incluyendo los consumidores correctos. No se activó ninguna funcionalidad.
+
+Se auditó la cadena de nueve migraciones desde `e2073directoffer` hasta `e3054ssealerts`. En un PostgreSQL temporal se creó primero el esquema E2, se insertó una intención real con el código exacto de `fbfddc72a26a`, se aplicó `upgrade head` y se volvió a ejecutar ese código E2 sobre el esquema E3. La fila se conservó como `BROKER`, pudo pasar de `PENDING` a `PUBLISHED`, una segunda fila E2 pudo insertarse, el trigger SSE generó staging y el healthcheck respondió 200. La base temporal se eliminó al terminar.
+
+La auditoría distinguió dos tipos de rollback. Antes de activar sagas, las imágenes E2 pueden volver a operar sobre el esquema aditivo E3. Después de crear intenciones `STEP_FUNCTIONS`, el rollback debe ser hacia adelante, manteniendo la imagen E3 y apagando flags en orden, porque el backend E2 antiguo no filtra `delivery_kind`. No se debe ejecutar downgrade: varias migraciones lo bloquean explícitamente para no destruir outbox o historial SSE.
+
+También se documentó que las 29 rutas HTTP existentes siguen detrás de API Gateway, mientras el SSE requiere el host Nginx dedicado porque la HTTP API v2 actual no ofrece el streaming utilizado por el feed. El procedimiento incluye respaldo lógico, detención de escritores, migración con la imagen nueva, arranque escalonado, validaciones y activación gradual de relays y roles. El README quedó alineado con los tags ECR de 12 caracteres usados operacionalmente.
+
+Las pruebas focalizadas aprobaron **26/26**, Connector **198/198 más 12 subtests**, y CDK/Lambda **188/188**. La suite completa de Master aprobó **790 pruebas más 3 subtests**, pero dos fixtures de autenticación encontraron un deadlock al truncar después de la ejecución larga; repetidas aisladamente aprobaron **8/8**. Se registró además un drift preexistente de `alembic check`: las tablas SSE creadas mediante SQL y un índice de callbacks no figuran en `SQLModel.metadata`. `upgrade head` y `alembic current` sí funcionaron; la alineación de metadata quedó como corrección separada, sin ampliar esta PR.
+
+El cambio quedó en la PR Backend **#157**, commit `543f8c7`, dirigida a `develop`. No se publicaron imágenes, no se ejecutaron migraciones productivas, no se modificó API Gateway ni infraestructura AWS y los siete feature flags permanecieron desactivados.

@@ -108,21 +108,52 @@ encuentra secretos, no requieren limpieza. Cualquier borrado de log groups
 retenidos es una acción manual posterior, usando la lista exacta del intento
 fallido.
 
-### Recuperación de un despliegue preservado en CREATE_FAILED
+### Recuperación del despliegue preservado en UPDATE_FAILED
 
-Si el despliegue se ejecutó con `--disable-rollback` y solo falló la revocación
-del egress inicial de los security groups, no se debe borrar el stack ni editar
-los grupos manualmente. Primero se publican como versiones predeterminadas las
-policies actualizadas `EnergySharkSagasCfnExecution-us-east-2` y
-`EnergySharkCdkBootstrapBoundary-us-east-2`. Luego se verifica que el stack
-siga en `CREATE_FAILED`, que los dos SG físicos pertenezcan a la VPC productiva
-y que no haya otro error pendiente en Events.
+No borrar el stack ni editar o eliminar manualmente los dos security groups.
+Primero se publica una nueva versión predeterminada de
+`EnergySharkSagasCfnExecution-us-east-2`; la boundary actual ya contiene las
+acciones y el límite de VPC necesarios. Verificar que el rol `cfn-exec` conserva
+ambas políticas, que los dos SG siguen vacíos y sin tags, y guardar Events como
+evidencia.
 
-CloudFormation permite usar **Retry** sobre un create preservado cuando la
-plantilla no necesita cambios y el defecto fue exclusivamente de permisos. La
-operación reintenta los recursos fallidos y conserva los que están en
-`CREATE_COMPLETE`; por lo tanto, se usa la plantilla y parámetros ya
-desplegados, sin ejecutar un nuevo `cdk deploy`. Si aparece un error distinto,
-se detiene el procedimiento y se vuelve a auditar antes de escoger Update o
-Rollback. Referencia: [opciones de fallo de
+En una ventana autorizada, la política se actualiza creando una versión
+administrada nueva; no se reemplaza ni se separa del rol:
+
+```bash
+aws iam create-policy-version \
+  --policy-arn arn:aws:iam::521294961974:policy/EnergySharkSagasCfnExecution-us-east-2 \
+  --policy-document file://infra/cdk/iam/EnergySharkSagasCfnExecution-us-east-2.json \
+  --set-as-default
+```
+
+Si ya existen cinco versiones, listar y eliminar primero únicamente una versión
+antigua que no sea la predeterminada. No publicar una boundary nueva: su versión
+actual ya permite la intersección requerida.
+
+En este despliegue **Retry no es la vía recomendada**: ya produjo un error
+interno sobre un `Fn::GetAtt` inexistente aunque la plantilla local y la
+registrada fueran equivalentes. Usar el change set explícito que CloudFormation
+aceptó, con la misma plantilla y parámetros. Antes de ejecutarlo, confirmar que
+solo propone 27 `Add` y dos `Modify` con reemplazo para los SG, sin eliminar ni
+reemplazar los 47 recursos `CREATE_COMPLETE`.
+
+```bash
+aws cloudformation describe-change-set --region us-east-2 \
+  --stack-name EnergySharkProd-Sagas --change-set-name <change-set>
+aws cloudformation execute-change-set --region us-east-2 \
+  --stack-name EnergySharkProd-Sagas --change-set-name <change-set> \
+  --disable-rollback
+```
+
+CloudFormation conoce los identificadores físicos de los grupos y la política
+actualizada permite `DeleteSecurityGroup` durante la fase sin tags. Por tanto,
+puede crear los reemplazos y retirar directamente
+`sg-0dc82c4a127f160c7` y `sg-02ece92a593a3f665`; no se requiere borrado manual.
+Si el change set cambia, si aparece una dependencia inesperada o si la
+eliminación falla, detenerse y revisar Events antes de intervenir recursos.
+Mantener `--disable-rollback`, los feature flags apagados y la termination
+protection activa mientras se completa esta recuperación.
+
+Referencia general: [opciones de fallo de
 CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stack-failure-options.html).

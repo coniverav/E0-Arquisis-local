@@ -163,6 +163,61 @@ class PrivateProxyConfigurationTest(unittest.TestCase):
                 3,
             )
 
+    def test_all_e3_feature_flags_match_between_local_and_production_compose(self) -> None:
+        composes = {
+            name: (REPOSITORY_ROOT / name).read_text(encoding="utf-8")
+            for name in ("docker-compose.yml", "docker-compose.prod.yml")
+        }
+
+        def service_environment(compose: str, service: str) -> str:
+            lines = compose.splitlines()
+            start = lines.index(f"  {service}:") + 1
+            block = []
+            for line in lines[start:]:
+                if line.startswith("  ") and not line.startswith("    "):
+                    break
+                block.append(line)
+            return "\n".join(block)
+
+        consumers = {
+            "master": {
+                "E3_SELLER_SAGA_ENABLED",
+                "E3_BUYER_SAGA_ENABLED",
+                "E3_CYCLE_REPORTS_OUTBOX_ENABLED",
+                "E3_OWN_OFFERS_OUTBOX_ENABLED",
+            },
+            "master2": {
+                "E3_SELLER_SAGA_ENABLED",
+                "E3_BUYER_SAGA_ENABLED",
+                "E3_CYCLE_REPORTS_OUTBOX_ENABLED",
+                "E3_OWN_OFFERS_OUTBOX_ENABLED",
+            },
+            "cycle-scheduler": {
+                "E3_SELLER_SAGA_ENABLED",
+                "E3_BUYER_SAGA_ENABLED",
+            },
+            "connector": {
+                "E3_BROKER_OUTBOX_RELAY_ENABLED",
+                "E3_SAGA_OUTBOX_RELAY_ENABLED",
+                "E3_BUYER_CALLBACK_RELAY_ENABLED",
+            },
+        }
+        all_flags = set().union(*consumers.values())
+        example = (REPOSITORY_ROOT / ".env.example").read_text(encoding="utf-8")
+
+        for flag in all_flags:
+            self.assertIn(f"{flag}=false", example)
+
+        for service, expected in consumers.items():
+            local = service_environment(composes["docker-compose.yml"], service)
+            production = service_environment(
+                composes["docker-compose.prod.yml"], service
+            )
+            for flag in all_flags:
+                declaration = f"{flag}: ${{{flag}:-false}}"
+                self.assertEqual(declaration in local, flag in expected)
+                self.assertEqual(declaration in production, flag in expected)
+
     def test_connector_uses_instance_profile_without_static_keys(self) -> None:
         for name in ("docker-compose.yml", "docker-compose.prod.yml"):
             compose = (REPOSITORY_ROOT / name).read_text(encoding="utf-8")

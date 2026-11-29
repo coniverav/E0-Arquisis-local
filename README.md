@@ -436,7 +436,7 @@ aws ecr get-login-password --region us-east-2 \\
 
 ### Build de las imágenes
 ```bash
-TAG=$(git rev-parse --short HEAD)
+TAG=$(git rev-parse --short=12 HEAD)
 docker build \\
   --platform linux/amd64 \\
   -t 521294961974.dkr.ecr.us-east-2.amazonaws.com/energyshark-backend:api-$TAG \\

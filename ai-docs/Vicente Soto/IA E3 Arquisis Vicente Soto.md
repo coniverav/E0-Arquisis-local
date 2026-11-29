@@ -361,3 +361,23 @@ La serialización de AD4 continúa dependiendo de transacciones y locks PostgreS
 La validación aprobó **185/185 pruebas CDK/Lambda** y **24/24 pruebas focalizadas** de infraestructura y ASL. La síntesis offline de `EnergySharkProd-Sagas` conservó **76 recursos**, **13 Lambdas** y ninguna propiedad de concurrencia reservada por defecto; también se verificó la configuración opcional positiva, el rechazo de cero, la estabilidad de logical IDs y `git diff --check`.
 
 El cambio quedó integrado mediante la PR Backend **#152**, commit `f493f25` y merge `42ed028`. No se modificaron políticas IAM ni security groups, no se desplegó AWS y los feature flags permanecieron desactivados. La recuperación recomendada es continuar con un change set explícito que preserve los 53 recursos completos y reintente las 13 Lambdas fallidas y los diez recursos pendientes.
+
+---
+
+# Cierre del despliegue de sagas y corrección operativa de Squid
+
+### Prompt relevante
+
+> "Corrige el problema operativo detectado durante el despliegue real de E3-055/E3-056. El stack ya tiene 76 recursos, HAProxy funciona y Squid respeta la allowlist, pero su healthcheck depende de pebble, que no existe en la imagen, y registra errores de permisos en cache_log y del pinger ICMP. Valida la imagen fijada con las mismas restricciones de Compose, conserva read_only y no-new-privileges, abre una PR técnica y distingue lo observado en producción de lo preparado localmente."
+
+### Resumen de la respuesta y utilidad
+
+Antes de esta corrección se integró la PR Backend **#153**, commit `40d2f5a` y merge `3e72407`, que fijó los nombres físicos `EnergySharkProd-Sagas-Seller` y `EnergySharkProd-Sagas-Buyer`. Esto alineó las máquinas con los ARN permitidos por IAM sin cambiar logical IDs ni los otros 68 recursos ya creados. El despliegue real posterior terminó en `UPDATE_COMPLETE`: quedaron los **76/76 recursos**, termination protection activa, el instance profile y el security group de proxies asociados a EC2, y los siete feature flags todavía en `false`.
+
+En producción se comprobó que IMDSv2 funciona desde EC2 y Connector, HAProxy permanece healthy y PostgreSQL responde mediante el puerto privado 15432. Squid permitió CONNECT hacia Wallet, Secrets Manager y Step Functions y rechazó `example.com`, por lo que la allowlist era correcta. Sin embargo, aparecía `unhealthy` porque la imagen no incluye `pebble`; además registraba un error al abrir `cache_log` en `stderr` y otro al iniciar el auxiliar ICMP. Los servicios E2 no fueron recreados ni interrumpidos.
+
+El diagnóstico local usó el mismo digest productivo y reprodujo los errores con `read_only`, `no-new-privileges` y los `tmpfs` de Compose. Se comprobó que Squid opera como UID/GID 13, mientras los montajes temporales quedaban `root:root`. La solución ejecuta el proxy como `13:13`, asigna los tres `tmpfs` a ese usuario, reemplaza `pebble` por `squid -k check` más una apertura TCP local al puerto 3128 y desactiva el pinger ICMP, innecesario para un proxy exclusivamente CONNECT. No se añadieron privilegios ni dependencias externas al healthcheck.
+
+La imagen exacta quedó `healthy`, sin advertencias de `cache_log` ni pinger, y consumió aproximadamente **13,2 MiB** en la prueba local. Wallet, Secrets Manager y Step Functions respondieron CONNECT 200; `example.com` continuó respondiendo 403. Aprobaron **187/187 pruebas CDK/Lambda**, la validación de Compose sin leer el `.env` privado y `git diff --check`.
+
+La corrección quedó en la PR Backend **#154**, commit `d84bcec`, dirigida a `develop`. El asistente no recreó contenedores en EC2 ni modificó AWS: después del merge todavía corresponde actualizar el repositorio productivo, validar Compose y recrear únicamente `saga-https-proxy`, manteniendo todos los feature flags desactivados y verificando nuevamente salud, logs, allowlist y memoria en producción.

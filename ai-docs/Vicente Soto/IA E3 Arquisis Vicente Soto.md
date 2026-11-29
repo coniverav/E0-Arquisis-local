@@ -301,3 +301,43 @@ La documentación oficial confirmó que CloudFormation no es compatible con exig
 La validación aprobó **15/15 pruebas IAM focalizadas** y **176/176 pruebas CDK/Lambda**. También pasaron la síntesis offline exclusiva de `EnergySharkProd-Sagas` en `us-east-2` y `git diff --check`. Ambas policies permanecieron bajo el límite de tamaño IAM. No se realizaron cambios en AWS ni EC2.
 
 El cambio quedó en la PR Backend **#149**, commit `c8b38e0`, dirigida a `develop` y pendiente de revisión al registrar esta entrada.
+
+---
+
+# Ciclo de vida IAM de security groups y recuperación del stack
+
+### Prompt relevante
+
+> "El stack `EnergySharkProd-Sagas` está en `UPDATE_FAILED`. `CreateSecurityGroup` y la revocación inicial de egress ya funcionan, pero ambos grupos fallaron en `CreateTags` y anteriormente `DeleteSecurityGroup` también falló sobre recursos todavía sin etiquetas. Audita integralmente CfnExecution y BootstrapBoundary, revisa los 27 recursos pendientes, conserva mínimo privilegio y prepara una recuperación que mantenga los 47 recursos ya creados."
+
+### Resumen de la respuesta y utilidad
+
+Se revisó el ciclo completo de los security groups y se separaron las autorizaciones de CfnExecution por fase. La creación continúa limitada a la VPC productiva; el etiquetado posterior admite lotes parciales únicamente con claves del proyecto o reservadas de AWS; la revocación inicial y eliminación de un grupo fallido requieren que todavía no exista la etiqueta del stack, la VPC exacta y `aws:ViaAWSService=true`; las mutaciones posteriores exigen `aws:cloudformation:stack-name=EnergySharkProd-Sagas`.
+
+También se auditó la plantilla sintetizada completa. Se comprobaron las acciones requeridas para las 13 Lambdas, dos máquinas Standard, dos versions, dos aliases, cuatro reglas de security groups, tres políticas IAM pendientes y un instance profile. No se agregaron permisos especulativos y se mantuvieron `PassRole`, nombres y ARN restringidos al stack.
+
+Las pruebas añadidas evaluaron condiciones antes y después del etiquetado, lotes parciales, VPC ajena y recursos pertenecientes a otro stack. La suite CDK/Lambda aprobó **178/178 pruebas** y la síntesis offline produjo **76 recursos**, sin referencias `Fn::GetAtt` inválidas. CfnExecution quedó en 6.133 de 6.144 caracteres y la boundary en 6.019.
+
+La recuperación se documentó mediante un change set explícito que preservaba los 47 recursos completos y reemplazaba únicamente los dos grupos fallidos. El despliegue posterior confirmó que CloudFormation logró eliminar esos grupos sin intervención manual, pero reveló una segunda denegación proveniente específicamente de la permissions boundary. Por ello la conclusión inicial de que la boundary no requería cambios quedó corregida en el trabajo siguiente.
+
+El cambio quedó integrado mediante la PR Backend **#150**, commit `68428a0`; el merge en `develop` fue `40c16aa`. No se ejecutaron despliegues ni modificaciones AWS desde el asistente.
+
+---
+
+# Corrección de permissions boundary para CreateTags posterior
+
+### Prompt relevante
+
+> "La PR #150 ya fue integrada y CfnExecution fue actualizada en AWS. El nuevo change set eliminó correctamente los security groups anteriores, pero los reemplazos volvieron a fallar en `ec2:CreateTags`: ahora el error indica que ninguna permissions boundary permite la acción. Identifica la condición exacta, corrige la boundary, evalúa la intersección efectiva para los 27 recursos pendientes y agrega pruebas que reproduzcan el etiquetado independiente sin tags previos."
+
+### Resumen de la respuesta y utilidad
+
+La comparación entre ambas políticas aisló la condición bloqueante de la boundary: `StringEqualsIfExists ec2:CreateAction=CreateSecurityGroup`. CfnExecution ya autorizaba el mismo recurso y VPC, mientras la boundary agregaba esa condición a una llamada `CreateTags` posterior. Se retiró únicamente esa condición de la boundary; CfnExecution quedó sin cambios y continúa aplicando las restricciones de claves, valores, VPC, etapa de aprovisionamiento, etiqueta reservada del stack y acceso reenviado.
+
+Se amplió la prueba local de IAM para evaluar por separado CfnExecution, BootstrapBoundary y su intersección. La regresión reconstruye la boundary anterior y demuestra la denegación, luego comprueba lotes parciales de etiquetas del sistema y del proyecto sobre un SG aún sin tags. La matriz también recorre el ciclo de vida de los 27 recursos pendientes y verifica casos negativos para otras VPC, prefijos, stacks, etiquetas y servicios `PassRole`.
+
+La revisión del template estándar de bootstrap confirmó que file publishing, image publishing, lookup y deploy no reciben acciones EC2. Como la boundary no concede permisos por sí sola, retirar la condición no entrega acceso nuevo a esos roles; solamente deja de bloquear a `cfn-exec`, cuya política de identidad conserva el mínimo privilegio.
+
+La suite IAM focalizada aprobó **20/20 pruebas**, la suite CDK/Lambda completa **181/181** y `cdk synth EnergySharkProd-Sagas` volvió a generar **76 recursos** sin `Fn::GetAtt` inválidos. CfnExecution permaneció en 6.133 caracteres y BootstrapBoundary bajó a 5.953. También se documentó cómo usar `sts:DecodeAuthorizationMessage` para conocer el contexto exacto y cómo continuar mediante un nuevo change set sin eliminar manualmente los grupos fallidos.
+
+La corrección quedó en la PR Backend **#151**, commit `80a42c3`, dirigida a `develop` y abierta al registrar esta entrada. No se modificó AWS, no se activaron feature flags y no se tocó infraestructura E2.

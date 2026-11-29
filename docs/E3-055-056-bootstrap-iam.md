@@ -193,12 +193,22 @@ acción no es compatible con CloudFormation, por lo que el aislamiento se hace
 por cuenta, región y VPC. `CreateTags` queda limitado al ARN de security group,
 a la misma VPC y, cuando AWS expone la clave, a
 `ec2:CreateAction=CreateSecurityGroup`; CfnExecution además exige las tres
-etiquetas del proyecto. Las mutaciones y el rollback requieren que el grupo ya
-conserve esas etiquetas.
+etiquetas del proyecto.
+
+EC2 crea inicialmente una regla de salida abierta y CloudFormation la revoca
+antes de que las etiquetas sean observables. Para esa única transición,
+`RevokeSecurityGroupEgress` no exige `ResourceTag`: queda limitado al ARN de
+security group de la cuenta y región, a la VPC productiva exacta y a llamadas
+realizadas vía un servicio AWS. Las autorizaciones de reglas, la eliminación y
+las demás mutaciones continúan exigiendo las etiquetas del proyecto. La
+permissions boundary conserva el mismo límite de VPC, por lo que la
+intersección efectiva no permite revocar reglas fuera de ella.
 
 Referencias: [autorización EC2 por acción y recurso](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html),
 [etiquetado durante creación](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/supported-iam-actions-tagging.html)
 y [limitación de CloudFormation con tags obligatorios](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-policy-examples.html).
+CloudFormation documenta además el uso de sesiones de acceso reenviado en sus
+[operaciones sobre recursos](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/fas-requests-and-permission-evaluation.html).
 
 ## Riesgos y revisión manual
 

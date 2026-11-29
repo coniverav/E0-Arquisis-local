@@ -17,6 +17,7 @@
         "cloudformation:ExecuteChangeSet",
         "cloudformation:GetTemplate",
         "cloudformation:ListChangeSets",
+        "cloudformation:ListStackResources",
         "cloudformation:RollbackStack",
         "cloudformation:UpdateStack",
         "cloudformation:UpdateTerminationProtection"

@@ -54,6 +54,10 @@ class ServerlessInfrastructureTest(unittest.TestCase):
         aliases = self.resources("AWS::StepFunctions::StateMachineAlias")
         self.assertEqual(len(aliases), 2)
 
+        expected_names = {
+            "SellerStateMachine": "EnergySharkDev-Sagas-Seller",
+            "BuyerStateMachine": "EnergySharkDev-Sagas-Buyer",
+        }
         timeouts = {}
         for name, machine in machines.items():
             properties = machine["Properties"]
@@ -64,7 +68,10 @@ class ServerlessInfrastructureTest(unittest.TestCase):
             )
             self.assertTrue(properties["DefinitionSubstitutions"])
             definition = json.loads(properties["DefinitionString"])
-            self.assertNotIn("StateMachineName", properties)
+            self.assertEqual(
+                properties["StateMachineName"],
+                expected_names[name],
+            )
             self.assertEqual(properties["EncryptionConfiguration"], {"Type": "AWS_OWNED_KEY"})
             timeouts[name] = definition["TimeoutSeconds"]
             destination, = properties["LoggingConfiguration"]["Destinations"]

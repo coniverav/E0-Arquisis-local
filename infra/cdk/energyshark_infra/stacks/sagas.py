@@ -522,6 +522,9 @@ class SagasStack(Stack):
         machine = sfn.CfnStateMachine(
             self,
             f"{construct_name}StateMachine",
+            state_machine_name=(
+                f"{self.settings.stack_prefix}-Sagas-{construct_name}"
+            ),
             state_machine_type="STANDARD",
             encryption_configuration=sfn.CfnStateMachine.EncryptionConfigurationProperty(
                 type="AWS_OWNED_KEY",

@@ -248,8 +248,8 @@ cubierto así:
 | --- | --- |
 | 13 Lambdas | Create/Get/Update/Delete, tags, concurrencia y PassRole; los roles de función ya incluyen ENI. |
 | 4 reglas SG | Authorize/Revoke ingress y egress, después de etiquetar ambos grupos. |
-| 2 máquinas | Create/Describe/Update/Delete/Tag/Untag y PassRole a Step Functions. |
-| 2 versiones y 2 aliases | Publish/Delete y Create/Describe/Update/Delete; AWS autoriza estas acciones sobre el ARN de la máquina base. |
+| 2 máquinas | Create/Describe/Update/Delete/Tag/Untag y PassRole a Step Functions. Producción usa `EnergySharkProd-Sagas-Seller` y `EnergySharkProd-Sagas-Buyer`. |
+| 2 versiones y 2 aliases | Publish/Delete y Create/Describe/Update/Delete; AWS autoriza estas acciones sobre el ARN de la máquina base y agrega el calificador `:N` o `:live`. |
 | 3 políticas IAM | Put/Get/DeleteRolePolicy sobre roles `EnergySharkProd-Sagas-*`. |
 | 1 instance profile | Create/Get/AddRole/RemoveRole/Delete; este tipo no posee propiedad Tags en CloudFormation. |
 
@@ -288,8 +288,9 @@ decodificado es la fuente preferida para comprobar `ec2:CreateAction`.
   roles de aplicación. Incorporarla exigiría cambiar el stack CDK.
 - Los secretos tienen nombres explícitos `EnergySharkProd-Sagas-Database` y
   `EnergySharkProd-Sagas-Wallet`; sus ARN agregan el sufijo propio de Secrets
-  Manager y siguen cubiertos por el prefijo IAM. CloudFormation asigna los
-  nombres restantes, que deben conservar el prefijo del stack en el change set.
+  Manager y siguen cubiertos por el prefijo IAM. Las máquinas también tienen
+  nombres explícitos bajo `EnergySharkProd-Sagas-*`; los demás nombres físicos
+  asignados por CloudFormation deben conservar el prefijo del stack.
 - La boundary restringe deliberadamente el lookup role; por eso `--no-lookups`
   es obligatorio.
 - Policy Simulator y Access Analyzer son controles previos; el primer deploy

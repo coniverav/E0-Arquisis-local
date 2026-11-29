@@ -381,3 +381,25 @@ El diagnóstico local usó el mismo digest productivo y reprodujo los errores co
 La imagen exacta quedó `healthy`, sin advertencias de `cache_log` ni pinger, y consumió aproximadamente **13,2 MiB** en la prueba local. Wallet, Secrets Manager y Step Functions respondieron CONNECT 200; `example.com` continuó respondiendo 403. Aprobaron **187/187 pruebas CDK/Lambda**, la validación de Compose sin leer el `.env` privado y `git diff --check`.
 
 La corrección quedó en la PR Backend **#154**, commit `d84bcec`, dirigida a `develop`. El asistente no recreó contenedores en EC2 ni modificó AWS: después del merge todavía corresponde actualizar el repositorio productivo, validar Compose y recrear únicamente `saga-https-proxy`, manteniendo todos los feature flags desactivados y verificando nuevamente salud, logs, allowlist y memoria en producción.
+
+---
+
+# Validación temporal de conectividad desde Lambda
+
+### Prompt relevante
+
+> "Implementa una Lambda temporal de diagnóstico para comprobar desde producción la lectura de ambos secretos, PostgreSQL mediante una transacción read-only con SELECT 1, Wallet GET /balance y JWKS. Reutiliza el rol, subnet, security group, proxy, log group y outputs existentes, no amplíes permisos ni modifiques el stack, guarda evidencia sanitizada y elimina la función confirmando ResourceNotFoundException."
+
+### Resumen de la respuesta y utilidad
+
+Después de integrar la PR **#154**, la corrección se aplicó en producción recreando únicamente `saga-https-proxy`. HAProxy y Squid quedaron `healthy`; la allowlist volvió a permitir Wallet, Secrets Manager y Step Functions y continuó bloqueando destinos no autorizados. También se cargaron los valores reales de ambos secretos en Secrets Manager, se verificó que `AWSCURRENT` apunta a las versiones correctas y se eliminaron los archivos temporales utilizados durante esa carga. Estas comprobaciones fueron realizadas operacionalmente en producción; no fueron simuladas por el asistente.
+
+Para validar la ruta completa desde Lambda se descartó reutilizar directamente una de las 13 funciones: `validate-buyer-token` depende de datos E3 ya migrados para alcanzar JWKS, mientras las reconciliaciones pueden registrar cuota o requieren swaps reales. Se preparó en cambio un probe ZIP temporal que reutiliza la configuración de `validate-buyer-token` sin crear roles, security groups, log groups ni cambios CloudFormation.
+
+El probe usa el archivo privado de outputs ya conservado y no consulta CloudFormation. Lee ambos secretos solicitando explícitamente `AWSCURRENT`, ejecuta `SELECT 1` dentro de una transacción PostgreSQL read-only, consulta solamente `GET /v1/balance` y el JWKS público, y rechaza redirecciones para no reenviar `X-Api-Key`. La respuesta conserva únicamente booleanos, códigos HTTP y cantidad de claves; no registra ni retorna secretos, DSN, API keys, JWT o balances.
+
+El orquestador crea una sola Lambda temporal, reutiliza subnet, security group, proxy y el log group ya autorizado, guarda el resultado sanitizado con permisos 0600 y elimina exclusivamente esa función. La limpieza comprueba su descripción y tags y sólo se considera exitosa al recibir `ResourceNotFoundException`; `AccessDenied` permanece como error. Si `grupo10` no puede ejecutar operaciones directas de Lambda, el mismo procedimiento puede realizarse desde CloudShell con la identidad administradora existente, sin ampliar permisos.
+
+La validación local aprobó **7/7 pruebas nuevas** y **8/8 pruebas de conectividad privada**. El ZIP Python 3.12/x86_64 se construyó correctamente con `psycopg` y `psycopg-binary` **3.2.13**, las mismas versiones productivas, y el escaneo focalizado no detectó secretos. La suite general de herramientas aprobó 43 de 44 casos; el único fallo fue ajeno al cambio y corresponde al `.env` privado y una copia local de `.venv` presentes en el workspace.
+
+La preparación quedó en la PR Backend **#155**, commit `04846ad`, dirigida a `develop`. La Lambda temporal todavía **no se ha creado ni ejecutado en AWS**; por tanto, la conectividad Lambda→Secrets Manager→PostgreSQL/Wallet/JWKS sigue pendiente de esta prueba real. Los siete feature flags permanecen en `false`.

@@ -53,19 +53,26 @@ services:
     image: ubuntu/squid:6.6-24.04_edge@sha256:d9c34c5ab74c6dd41cf1070d9b4221aac072e67e983527ca2d41512958f77506
     container_name: saga-https-proxy
     restart: unless-stopped
+    user: "13:13"
     read_only: true
     security_opt:
       - no-new-privileges:true
     volumes:
       - ./infra/proxy/squid-sagas.conf:/etc/squid/squid.conf:ro
     tmpfs:
-      - /run
-      - /var/log/squid
-      - /var/spool/squid
+      - /run:uid=13,gid=13,mode=0750
+      - /var/log/squid:uid=13,gid=13,mode=0750
+      - /var/spool/squid:uid=13,gid=13,mode=0750
     ports:
       - "${E3_EC2_PRIVATE_IP:-127.0.0.1}:${E3_HTTPS_PROXY_PORT:-3128}:3128"
     healthcheck:
-      test: ["CMD", "pebble", "health"]
+      test:
+        - CMD
+        - /usr/bin/bash
+        - -ec
+        - >-
+          /usr/sbin/squid -k check >/dev/null 2>&1;
+          exec 3<>/dev/tcp/127.0.0.1/3128
       interval: 20s
       timeout: 5s
       retries: 3

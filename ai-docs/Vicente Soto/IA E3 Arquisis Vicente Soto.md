@@ -341,3 +341,23 @@ La revisión del template estándar de bootstrap confirmó que file publishing, 
 La suite IAM focalizada aprobó **20/20 pruebas**, la suite CDK/Lambda completa **181/181** y `cdk synth EnergySharkProd-Sagas` volvió a generar **76 recursos** sin `Fn::GetAtt` inválidos. CfnExecution permaneció en 6.133 caracteres y BootstrapBoundary bajó a 5.953. También se documentó cómo usar `sts:DecodeAuthorizationMessage` para conocer el contexto exacto y cómo continuar mediante un nuevo change set sin eliminar manualmente los grupos fallidos.
 
 La corrección quedó en la PR Backend **#151**, commit `80a42c3`, dirigida a `develop` y abierta al registrar esta entrada. No se modificó AWS, no se activaron feature flags y no se tocó infraestructura E2.
+
+---
+
+# Concurrencia Lambda opcional para las sagas
+
+### Prompt relevante
+
+> "El despliegue de EnergySharkProd-Sagas avanzó después de la PR #151, pero las 13 Lambdas fallaron porque ReservedConcurrentExecutions=2 totalizaba 26 reservas y la cuota regional era de diez. Adapta CDK para omitir la concurrencia reservada por defecto, conservarla como opción futura, revisar los reintentos ante throttling y mantener AD4, AD7, RNF02, G02 y G03 sin modificar IAM, security groups ni E2."
+
+### Resumen de la respuesta y utilidad
+
+La causa quedó acotada a la configuración CDK: los ambientes `dev`, `staging` y `prod` fijaban dos ejecuciones reservadas para cada una de las 13 funciones. Se eliminó ese valor predeterminado y la propiedad `ReservedConcurrentExecutions` ahora solo se sintetiza cuando `lambdaReservedConcurrency` se configura explícitamente con un entero positivo. El valor cero se rechaza porque bloquearía todas las invocaciones.
+
+La revisión de las máquinas detectó además cuatro tareas seller que no manejaban `Lambda.TooManyRequestsException`: rechazo del bid, registro de la espera terminal y ambas finalizaciones. Se añadió el mismo retry corto y acotado utilizado por el resto del flujo. No cambiaron las claves de idempotencia, task tokens, límites Wallet, deadlines, logical IDs ni la cantidad de recursos.
+
+La serialización de AD4 continúa dependiendo de transacciones y locks PostgreSQL, no de la reserva Lambda. Los reintentos conservan las identidades de operación y el cupo compartido de 120 escrituras Wallet por minuto. Las compensaciones, reconciliación y plazos de AD7 tampoco cambiaron; su cumplimiento temporal real sigue requiriendo medición después del despliegue. La concurrencia compartida introduce el riesgo de competir con otras funciones de la cuenta, por lo que se documentó observar throttling, ejecuciones concurrentes, duración de sagas y conexiones hacia PostgreSQL y los proxies.
+
+La validación aprobó **185/185 pruebas CDK/Lambda** y **24/24 pruebas focalizadas** de infraestructura y ASL. La síntesis offline de `EnergySharkProd-Sagas` conservó **76 recursos**, **13 Lambdas** y ninguna propiedad de concurrencia reservada por defecto; también se verificó la configuración opcional positiva, el rechazo de cero, la estabilidad de logical IDs y `git diff --check`.
+
+El cambio quedó integrado mediante la PR Backend **#152**, commit `f493f25` y merge `42ed028`. No se modificaron políticas IAM ni security groups, no se desplegó AWS y los feature flags permanecieron desactivados. La recuperación recomendada es continuar con un change set explícito que preserve los 53 recursos completos y reintente las 13 Lambdas fallidas y los diez recursos pendientes.

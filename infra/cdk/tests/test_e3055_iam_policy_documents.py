@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 import unittest
 
@@ -80,6 +81,60 @@ def all_actions(policy: dict) -> set[str]:
         for statement in policy["Statement"]
         for action in as_list(statement["Action"])
     }
+
+
+def _matches(value: str, expected, *, wildcard: bool = False) -> bool:
+    expected_values = as_list(expected)
+    if wildcard:
+        return any(fnmatchcase(value, item) for item in expected_values)
+    return value in expected_values
+
+
+def _conditions_match(conditions: dict, context: dict) -> bool:
+    for operator, entries in conditions.items():
+        for key, expected in entries.items():
+            present = key in context
+            actual = context.get(key)
+            if operator == "Null":
+                if str(not present).lower() != str(expected).lower():
+                    return False
+            elif operator in {"StringEquals", "ArnEquals", "Bool"}:
+                if not present or not _matches(str(actual), expected):
+                    return False
+            elif operator == "StringEqualsIfExists":
+                if present and not _matches(str(actual), expected):
+                    return False
+            elif operator == "ForAllValues:StringLike":
+                if present and not all(
+                    _matches(str(item), expected, wildcard=True)
+                    for item in as_list(actual)
+                ):
+                    return False
+            else:  # pragma: no cover - obliga a ampliar el evaluador al cambiar IAM
+                raise AssertionError(f"Operador IAM no evaluado: {operator}")
+    return True
+
+
+def allows(policy: dict, action: str, resource: str, context: dict) -> bool:
+    return any(
+        statement["Effect"] == "Allow"
+        and any(fnmatchcase(action, item) for item in as_list(statement["Action"]))
+        and any(fnmatchcase(resource, item) for item in as_list(statement["Resource"]))
+        and _conditions_match(statement.get("Condition", {}), context)
+        for statement in policy["Statement"]
+    )
+
+
+def effectively_allows(
+    execution: dict,
+    boundary: dict,
+    action: str,
+    resource: str,
+    context: dict,
+) -> bool:
+    return allows(execution, action, resource, context) and allows(
+        boundary, action, resource, context
+    )
 
 
 class IamPolicyDocumentsTest(unittest.TestCase):
@@ -268,6 +323,49 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             13,
         )
 
+        pending_counts = {
+            "AWS::Lambda::Function": 13,
+            "AWS::StepFunctions::StateMachine": 2,
+            "AWS::StepFunctions::StateMachineAlias": 2,
+            "AWS::StepFunctions::StateMachineVersion": 2,
+            "AWS::EC2::SecurityGroupEgress": 2,
+            "AWS::EC2::SecurityGroupIngress": 2,
+            "AWS::IAM::InstanceProfile": 1,
+        }
+        self.assertEqual(sum(pending_counts.values()) + 3, 27)
+        for resource_type, count in pending_counts.items():
+            self.assertEqual(
+                sum(
+                    resource["Type"] == resource_type
+                    for resource in template["Resources"].values()
+                ),
+                count,
+                resource_type,
+            )
+        pending_policy_prefixes = {
+            "SellerStateMachineRoleDefaultPolicy",
+            "BuyerStateMachineRoleDefaultPolicy",
+            "ConnectorSagaRoleDefaultPolicy",
+        }
+        self.assertEqual(
+            {
+                prefix
+                for prefix in pending_policy_prefixes
+                if any(
+                    logical_id.startswith(prefix)
+                    and resource["Type"] == "AWS::IAM::Policy"
+                    for logical_id, resource in template["Resources"].items()
+                )
+            },
+            pending_policy_prefixes,
+        )
+        instance_profile, = (
+            resource
+            for resource in template["Resources"].values()
+            if resource["Type"] == "AWS::IAM::InstanceProfile"
+        )
+        self.assertNotIn("Tags", instance_profile["Properties"])
+
         tag_restricted_types = {
             "AWS::EC2::SecurityGroup",
             "AWS::IAM::Role",
@@ -427,38 +525,43 @@ class IamPolicyDocumentsTest(unittest.TestCase):
         )
         self.assertEqual(create_tags["Resource"], SECURITY_GROUP_ARN)
         self.assertEqual(
-            create_tags["Condition"]["StringEqualsIfExists"]["ec2:CreateAction"],
-            "CreateSecurityGroup",
-        )
-        self.assertEqual(
             create_tags["Condition"]["ArnEquals"]["ec2:Vpc"],
             PRODUCTION_VPC_ARN,
         )
         for key, value in REQUIRED_TAGS.items():
             self.assertEqual(
-                create_tags["Condition"]["StringEquals"][f"aws:RequestTag/{key}"],
+                create_tags["Condition"]["StringEqualsIfExists"][
+                    f"aws:RequestTag/{key}"
+                ],
                 value,
             )
+        self.assertEqual(
+            set(
+                create_tags["Condition"]["ForAllValues:StringLike"][
+                    "aws:TagKeys"
+                ]
+            ),
+            {"Environment", "ManagedBy", "Project", "aws:*"},
+        )
 
         mutation, = (
             statement
             for statement in execution
             if "ec2:DeleteSecurityGroup" in as_list(statement["Action"])
+            and "StringEquals" in statement["Condition"]
         )
-        self.assertNotIn(
-            "ec2:RevokeSecurityGroupEgress",
-            as_list(mutation["Action"]),
-        )
+        self.assertIn("ec2:RevokeSecurityGroupEgress", as_list(mutation["Action"]))
         self.assertEqual(mutation["Resource"], SECURITY_GROUP_ARN)
         self.assertEqual(
             mutation["Condition"]["ArnEquals"]["ec2:Vpc"],
             PRODUCTION_VPC_ARN,
         )
-        for key, value in REQUIRED_TAGS.items():
-            self.assertEqual(
-                mutation["Condition"]["StringEquals"][f"aws:ResourceTag/{key}"],
-                value,
-            )
+        self.assertEqual(
+            mutation["Condition"]["StringEquals"][
+                "aws:ResourceTag/aws:cloudformation:stack-name"
+            ],
+            "EnergySharkProd-Sagas",
+        )
 
         boundary_create, = (
             statement
@@ -486,12 +589,16 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             "CreateSecurityGroup",
         )
 
-    def test_initial_default_egress_can_be_revoked_before_security_group_tags(self) -> None:
+    def test_initial_default_egress_and_failed_group_can_be_cleaned_before_tags(
+        self,
+    ) -> None:
         execution_revoke, = (
             statement
             for statement in self.policies["execution"]["Statement"]
-            if as_list(statement["Action"]) == ["ec2:RevokeSecurityGroupEgress"]
+            if "ec2:RevokeSecurityGroupEgress" in as_list(statement["Action"])
+            and "Null" in statement.get("Condition", {})
         )
+        self.assertIn("ec2:DeleteSecurityGroup", as_list(execution_revoke["Action"]))
         self.assertEqual(execution_revoke["Resource"], SECURITY_GROUP_ARN)
         self.assertEqual(
             execution_revoke["Condition"]["ArnEquals"]["ec2:Vpc"],
@@ -501,12 +608,11 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             execution_revoke["Condition"]["Bool"]["aws:ViaAWSService"],
             "true",
         )
-        self.assertFalse(
-            any(
-                "ResourceTag" in key
-                for operator in execution_revoke["Condition"].values()
-                for key in operator
-            )
+        self.assertEqual(
+            execution_revoke["Condition"]["Null"][
+                "aws:ResourceTag/aws:cloudformation:stack-name"
+            ],
+            "true",
         )
 
         boundary_revoke = [
@@ -528,6 +634,153 @@ class IamPolicyDocumentsTest(unittest.TestCase):
                 for key in operator
             )
         )
+
+    def test_security_group_lifecycle_conditions_cover_before_and_after_tagging(
+        self,
+    ) -> None:
+        execution = self.policies["execution"]
+        boundary = self.policies["boundary"]
+        security_group = SECURITY_GROUP_ARN.removesuffix("*") + "sg-0123456789"
+        base = {
+            "ec2:Vpc": PRODUCTION_VPC_ARN,
+            "aws:ViaAWSService": "true",
+        }
+
+        for action in (
+            "ec2:DeleteSecurityGroup",
+            "ec2:RevokeSecurityGroupEgress",
+        ):
+            self.assertTrue(
+                effectively_allows(
+                    execution, boundary, action, security_group, base
+                ),
+                action,
+            )
+
+        self.assertFalse(
+            effectively_allows(
+                execution,
+                boundary,
+                "ec2:DeleteSecurityGroup",
+                security_group,
+                {"ec2:Vpc": PRODUCTION_VPC_ARN},
+            )
+        )
+        self.assertFalse(
+            effectively_allows(
+                execution,
+                boundary,
+                "ec2:DeleteSecurityGroup",
+                security_group,
+                {
+                    "ec2:Vpc": (
+                        f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/vpc-distinta"
+                    ),
+                    "aws:ViaAWSService": "true",
+                },
+            )
+        )
+
+        saga_tagged = {
+            **base,
+            "aws:ResourceTag/aws:cloudformation:stack-name": (
+                "EnergySharkProd-Sagas"
+            ),
+        }
+        for action in (
+            "ec2:AuthorizeSecurityGroupEgress",
+            "ec2:AuthorizeSecurityGroupIngress",
+            "ec2:DeleteSecurityGroup",
+            "ec2:DeleteTags",
+            "ec2:RevokeSecurityGroupEgress",
+            "ec2:RevokeSecurityGroupIngress",
+        ):
+            self.assertTrue(
+                effectively_allows(
+                    execution, boundary, action, security_group, saga_tagged
+                ),
+                action,
+            )
+
+        other_stack = {
+            **base,
+            "aws:ResourceTag/aws:cloudformation:stack-name": "E2-Production",
+        }
+        for action in (
+            "ec2:AuthorizeSecurityGroupIngress",
+            "ec2:DeleteSecurityGroup",
+            "ec2:RevokeSecurityGroupEgress",
+        ):
+            self.assertFalse(
+                effectively_allows(
+                    execution, boundary, action, security_group, other_stack
+                ),
+                action,
+            )
+
+    def test_standalone_create_tags_allows_split_cloudformation_batches_only(
+        self,
+    ) -> None:
+        execution = self.policies["execution"]
+        boundary = self.policies["boundary"]
+        security_group = SECURITY_GROUP_ARN.removesuffix("*") + "sg-0123456789"
+
+        batches = (
+            {
+                "aws:TagKeys": list(REQUIRED_TAGS),
+                **{
+                    f"aws:RequestTag/{key}": value
+                    for key, value in REQUIRED_TAGS.items()
+                },
+            },
+            {
+                "aws:TagKeys": [
+                    "aws:cloudformation:logical-id",
+                    "aws:cloudformation:stack-id",
+                    "aws:cloudformation:stack-name",
+                ]
+            },
+        )
+        for batch in batches:
+            self.assertTrue(
+                effectively_allows(
+                    execution,
+                    boundary,
+                    "ec2:CreateTags",
+                    security_group,
+                    {"ec2:Vpc": PRODUCTION_VPC_ARN, **batch},
+                )
+            )
+
+        denied = (
+            {
+                "ec2:Vpc": PRODUCTION_VPC_ARN,
+                "aws:TagKeys": ["Owner"],
+                "aws:RequestTag/Owner": "grupo10",
+            },
+            {
+                "ec2:Vpc": PRODUCTION_VPC_ARN,
+                "aws:TagKeys": ["Project"],
+                "aws:RequestTag/Project": "OtroProyecto",
+            },
+            {
+                "ec2:Vpc": (
+                    f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/vpc-distinta"
+                ),
+                "aws:TagKeys": ["Project"],
+                "aws:RequestTag/Project": "EnergyShark",
+            },
+        )
+        for context in denied:
+            self.assertFalse(
+                effectively_allows(
+                    execution,
+                    boundary,
+                    "ec2:CreateTags",
+                    security_group,
+                    context,
+                )
+            )
 
     def test_boundary_lists_resources_only_for_sagas_stack(self) -> None:
         matching = [

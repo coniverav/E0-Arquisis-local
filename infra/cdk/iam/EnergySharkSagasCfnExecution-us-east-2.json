@@ -138,11 +138,6 @@
     },
     {
       "Effect": "Allow",
-      "Action": "logs:DescribeLogGroups",
-      "Resource": "*"
-    },
-    {
-      "Effect": "Allow",
       "Action": "secretsmanager:CreateSecret",
       "Resource": "arn:aws:secretsmanager:us-east-2:521294961974:secret:EnergySharkProd-Sagas-*",
       "Condition": {
@@ -167,7 +162,10 @@
     },
     {
       "Effect": "Allow",
-      "Action": "secretsmanager:GetRandomPassword",
+      "Action": [
+        "logs:DescribeLogGroups",
+        "secretsmanager:GetRandomPassword"
+      ],
       "Resource": "*"
     },
     {
@@ -215,13 +213,18 @@
       "Action": "ec2:CreateTags",
       "Resource": "arn:aws:ec2:us-east-2:521294961974:security-group/*",
       "Condition": {
-        "StringEquals": {
+        "ForAllValues:StringLike": {
+          "aws:TagKeys": [
+            "Environment",
+            "ManagedBy",
+            "Project",
+            "aws:*"
+          ]
+        },
+        "StringEqualsIfExists": {
           "aws:RequestTag/Environment": "prod",
           "aws:RequestTag/ManagedBy": "AWS-CDK",
           "aws:RequestTag/Project": "EnergyShark"
-        },
-        "StringEqualsIfExists": {
-          "ec2:CreateAction": "CreateSecurityGroup"
         },
         "ArnEquals": {
           "ec2:Vpc": "arn:aws:ec2:us-east-2:521294961974:vpc/vpc-0e7ee77fd065bea62"
@@ -230,7 +233,10 @@
     },
     {
       "Effect": "Allow",
-      "Action": "ec2:RevokeSecurityGroupEgress",
+      "Action": [
+        "ec2:DeleteSecurityGroup",
+        "ec2:RevokeSecurityGroupEgress"
+      ],
       "Resource": "arn:aws:ec2:us-east-2:521294961974:security-group/*",
       "Condition": {
         "ArnEquals": {
@@ -238,6 +244,9 @@
         },
         "Bool": {
           "aws:ViaAWSService": "true"
+        },
+        "Null": {
+          "aws:ResourceTag/aws:cloudformation:stack-name": "true"
         }
       }
     },
@@ -246,17 +255,15 @@
       "Action": [
         "ec2:AuthorizeSecurityGroupEgress",
         "ec2:AuthorizeSecurityGroupIngress",
-        "ec2:CreateTags",
         "ec2:DeleteSecurityGroup",
         "ec2:DeleteTags",
+        "ec2:RevokeSecurityGroupEgress",
         "ec2:RevokeSecurityGroupIngress"
       ],
       "Resource": "arn:aws:ec2:us-east-2:521294961974:security-group/*",
       "Condition": {
         "StringEquals": {
-          "aws:ResourceTag/Environment": "prod",
-          "aws:ResourceTag/ManagedBy": "AWS-CDK",
-          "aws:ResourceTag/Project": "EnergyShark"
+          "aws:ResourceTag/aws:cloudformation:stack-name": "EnergySharkProd-Sagas"
         },
         "ArnEquals": {
           "ec2:Vpc": "arn:aws:ec2:us-east-2:521294961974:vpc/vpc-0e7ee77fd065bea62"

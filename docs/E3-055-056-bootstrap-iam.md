@@ -141,6 +141,9 @@ Casos mínimos para registrar antes del despliegue:
 | Eliminar `EnergySharkProd-Sagas` para recuperar `ROLLBACK_COMPLETE` | `allowed` |
 | Eliminar otro stack | `implicitDeny` |
 | Crear un security group en la VPC productiva y etiquetarlo | `allowed` |
+| Etiquetar el SG en llamadas separadas de CloudFormation | `allowed` solo para tags del proyecto o reservados `aws:*` |
+| Revocar el egress o borrar un SG fallido antes de etiquetarlo | `allowed` solo vía servicio AWS y en la VPC productiva |
+| Mutar un SG etiquetado por otro stack | `implicitDeny` |
 | Crear el security group en otra VPC/región | `implicitDeny` |
 
 Para `iam:PassRole` se debe incluir el contexto
@@ -189,26 +192,53 @@ desactivados y seguir la instalación/rollback de `E3-055-step-functions-iac.md`
 
 `CreateSecurityGroup` autoriza dos recursos: la VPC existente exacta y el
 security group todavía sin identificador. AWS advierte que exigir tags en esa
-acción no es compatible con CloudFormation, por lo que el aislamiento se hace
-por cuenta, región y VPC. `CreateTags` queda limitado al ARN de security group,
-a la misma VPC y, cuando AWS expone la clave, a
-`ec2:CreateAction=CreateSecurityGroup`; CfnExecution además exige las tres
-etiquetas del proyecto.
+acción no es compatible con CloudFormation, por lo que el aislamiento inicial
+se hace por cuenta, región y VPC.
 
-EC2 crea inicialmente una regla de salida abierta y CloudFormation la revoca
-antes de que las etiquetas sean observables. Para esa única transición,
-`RevokeSecurityGroupEgress` no exige `ResourceTag`: queda limitado al ARN de
-security group de la cuenta y región, a la VPC productiva exacta y a llamadas
-realizadas vía un servicio AWS. Las autorizaciones de reglas, la eliminación y
-las demás mutaciones continúan exigiendo las etiquetas del proyecto. La
-permissions boundary conserva el mismo límite de VPC, por lo que la
-intersección efectiva no permite revocar reglas fuera de ella.
+El resource provider crea el grupo, revoca su egress predeterminado y luego
+ejecuta `CreateTags` como una llamada independiente. Esa llamada no tiene por
+qué exponer `ec2:CreateAction` ni incluir todas las etiquetas en el mismo lote.
+Por eso `CreateTags` acepta lotes parciales, pero únicamente con las claves
+`Project`, `Environment`, `ManagedBy` o claves reservadas `aws:*`; si aparecen
+las tres claves propias, sus valores deben ser exactamente los del proyecto.
+El prefijo `aws:` está reservado y no puede ser creado, cambiado ni eliminado
+por el usuario.
+
+Antes del etiquetado, `RevokeSecurityGroupEgress` y `DeleteSecurityGroup` solo
+se autorizan sobre un SG de la VPC productiva, mediante acceso reenviado de un
+servicio AWS y cuando falta la etiqueta reservada
+`aws:cloudformation:stack-name`. Esto permite crear y también limpiar un grupo
+fallido. Después del etiquetado, autorizar o revocar reglas, borrar tags o el
+grupo exige `aws:cloudformation:stack-name=EnergySharkProd-Sagas`. La boundary
+mantiene el mismo límite de VPC; la política efectiva es la intersección de
+ambos documentos.
 
 Referencias: [autorización EC2 por acción y recurso](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ec2.html),
 [etiquetado durante creación](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/supported-iam-actions-tagging.html)
 y [limitación de CloudFormation con tags obligatorios](https://docs.aws.amazon.com/vpc/latest/userguide/vpc-policy-examples.html).
 CloudFormation documenta además el uso de sesiones de acceso reenviado en sus
 [operaciones sobre recursos](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/fas-requests-and-permission-evaluation.html).
+
+## Auditoría preventiva de recursos pendientes
+
+La síntesis productiva contiene 13 Lambda Functions, dos máquinas Standard,
+dos versiones, dos aliases, cuatro reglas de SG, tres políticas inline aún
+dependientes de esos recursos y un instance profile. El ciclo requerido queda
+cubierto así:
+
+| Recursos | Cobertura comprobada |
+| --- | --- |
+| 13 Lambdas | Create/Get/Update/Delete, tags, concurrencia y PassRole; los roles de función ya incluyen ENI. |
+| 4 reglas SG | Authorize/Revoke ingress y egress, después de etiquetar ambos grupos. |
+| 2 máquinas | Create/Describe/Update/Delete/Tag/Untag y PassRole a Step Functions. |
+| 2 versiones y 2 aliases | Publish/Delete y Create/Describe/Update/Delete; AWS autoriza estas acciones sobre el ARN de la máquina base. |
+| 3 políticas IAM | Put/Get/DeleteRolePolicy sobre roles `EnergySharkProd-Sagas-*`. |
+| 1 instance profile | Create/Get/AddRole/RemoveRole/Delete; este tipo no posee propiedad Tags en CloudFormation. |
+
+No se agregó `DescribeSecurityGroupRules` ni permisos Lambda adicionales: no
+son requeridos por los recursos sintetizados ni existe un error real que los
+justifique. Cualquier acción nueva debe surgir de Events/CloudTrail y revisarse
+contra ambas políticas antes de concederla.
 
 ## Riesgos y revisión manual
 
@@ -224,3 +254,10 @@ CloudFormation documenta además el uso de sesiones de acceso reenviado en sus
   es obligatorio.
 - Policy Simulator y Access Analyzer son controles previos; el primer deploy
   debe conservar aprobación manual y monitoreo de `AccessDenied`.
+- La limpieza previa al etiquetado permite a CloudFormation borrar un SG sin
+  tags de esta VPC. IAM no expone una identidad de stack confiable antes de que
+  existan las etiquetas; por ello el riesgo residual se reduce con el trust del
+  rol exclusivo para CloudFormation, el alcance único del stack, la condición
+  `aws:ViaAWSService` y la revisión del change set. Un SG de E2 sin etiquetas
+  no queda distinguible por IAM en esa fase y nunca debe incorporarse al change
+  set de Sagas.

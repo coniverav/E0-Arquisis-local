@@ -181,10 +181,14 @@ class HandlerTest(unittest.TestCase):
 
 
 class OrchestrationTest(unittest.TestCase):
-    def test_dependencies_match_the_production_lambda(self) -> None:
+    def test_psycopg_runtime_dependencies_match_the_production_lambda(self) -> None:
         self.assertEqual(
             probe._dependency_pins(),
-            ["psycopg==3.2.13", "psycopg-binary==3.2.13"],
+            [
+                "psycopg==3.2.13",
+                "psycopg-binary==3.2.13",
+                "typing-extensions==4.16.0",
+            ],
         )
 
     def test_outputs_are_used_without_cloudformation_queries(self) -> None:

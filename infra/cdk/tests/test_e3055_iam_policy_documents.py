@@ -27,6 +27,17 @@ PRODUCTION_VPC_ARN = (
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/vpc-0e7ee77fd065bea62"
 )
 SECURITY_GROUP_ARN = f"arn:aws:ec2:{REGION}:{ACCOUNT}:security-group/*"
+SAMPLE_SECURITY_GROUP_ARN = SECURITY_GROUP_ARN.removesuffix("*") + "sg-0123456789"
+SAMPLE_LAMBDA_ARN = (
+    f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:EnergySharkProd-Sagas-Test"
+)
+SAMPLE_ROLE_ARN = f"arn:aws:iam::{ACCOUNT}:role/EnergySharkProd-Sagas-Test"
+SAMPLE_PROFILE_ARN = (
+    f"arn:aws:iam::{ACCOUNT}:instance-profile/EnergySharkProd-Sagas-Test"
+)
+SAMPLE_STATE_MACHINE_ARN = (
+    f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:EnergySharkProd-Sagas-Test"
+)
 REQUIRED_TAGS = {
     "Project": "EnergyShark",
     "Environment": "prod",
@@ -582,11 +593,10 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             boundary_mutation["Condition"]["ArnEquals"]["ec2:Vpc"],
             PRODUCTION_VPC_ARN,
         )
-        self.assertEqual(
-            boundary_mutation["Condition"]["StringEqualsIfExists"][
-                "ec2:CreateAction"
-            ],
-            "CreateSecurityGroup",
+        self.assertNotIn("StringEqualsIfExists", boundary_mutation["Condition"])
+        self.assertNotIn(
+            "ec2:CreateAction",
+            json.dumps(boundary_mutation["Condition"]),
         )
 
     def test_initial_default_egress_and_failed_group_can_be_cleaned_before_tags(
@@ -640,7 +650,7 @@ class IamPolicyDocumentsTest(unittest.TestCase):
     ) -> None:
         execution = self.policies["execution"]
         boundary = self.policies["boundary"]
-        security_group = SECURITY_GROUP_ARN.removesuffix("*") + "sg-0123456789"
+        security_group = SAMPLE_SECURITY_GROUP_ARN
         base = {
             "ec2:Vpc": PRODUCTION_VPC_ARN,
             "aws:ViaAWSService": "true",
@@ -723,11 +733,12 @@ class IamPolicyDocumentsTest(unittest.TestCase):
     ) -> None:
         execution = self.policies["execution"]
         boundary = self.policies["boundary"]
-        security_group = SECURITY_GROUP_ARN.removesuffix("*") + "sg-0123456789"
+        security_group = SAMPLE_SECURITY_GROUP_ARN
 
         batches = (
             {
                 "aws:TagKeys": list(REQUIRED_TAGS),
+                "ec2:CreateAction": "CreateTags",
                 **{
                     f"aws:RequestTag/{key}": value
                     for key, value in REQUIRED_TAGS.items()
@@ -736,10 +747,47 @@ class IamPolicyDocumentsTest(unittest.TestCase):
             {
                 "aws:TagKeys": [
                     "aws:cloudformation:logical-id",
-                    "aws:cloudformation:stack-id",
-                    "aws:cloudformation:stack-name",
-                ]
+                ],
+                "ec2:CreateAction": "CreateTags",
             },
+            {
+                "aws:TagKeys": ["Project"],
+                "aws:RequestTag/Project": "EnergyShark",
+            },
+        )
+        reproduced_context = {"ec2:Vpc": PRODUCTION_VPC_ARN, **batches[0]}
+        legacy_boundary = json.loads(json.dumps(boundary))
+        legacy_ec2, = (
+            statement
+            for statement in legacy_boundary["Statement"]
+            if "ec2:CreateTags" in as_list(statement["Action"])
+        )
+        legacy_ec2["Condition"]["StringEqualsIfExists"] = {
+            "ec2:CreateAction": "CreateSecurityGroup"
+        }
+        self.assertTrue(
+            allows(
+                execution,
+                "ec2:CreateTags",
+                security_group,
+                reproduced_context,
+            )
+        )
+        self.assertFalse(
+            allows(
+                legacy_boundary,
+                "ec2:CreateTags",
+                security_group,
+                reproduced_context,
+            )
+        )
+        self.assertTrue(
+            allows(
+                boundary,
+                "ec2:CreateTags",
+                security_group,
+                reproduced_context,
+            )
         )
         for batch in batches:
             self.assertTrue(
@@ -780,6 +828,209 @@ class IamPolicyDocumentsTest(unittest.TestCase):
                     security_group,
                     context,
                 )
+            )
+
+    def test_effective_intersection_covers_pending_resource_lifecycle(self) -> None:
+        execution = self.policies["execution"]
+        boundary = self.policies["boundary"]
+        request_tags = {
+            f"aws:RequestTag/{key}": value
+            for key, value in REQUIRED_TAGS.items()
+        }
+        saga_security_group = {
+            "ec2:Vpc": PRODUCTION_VPC_ARN,
+            "aws:ResourceTag/aws:cloudformation:stack-name": (
+                "EnergySharkProd-Sagas"
+            ),
+        }
+        cases = (
+            (
+                "13 Lambda Functions: create",
+                SAMPLE_LAMBDA_ARN,
+                ("lambda:CreateFunction",),
+                request_tags,
+            ),
+            (
+                "13 Lambda Functions: read/update/delete/tags/concurrency",
+                SAMPLE_LAMBDA_ARN,
+                (
+                    "lambda:DeleteFunction",
+                    "lambda:DeleteFunctionConcurrency",
+                    "lambda:GetFunction",
+                    "lambda:GetFunctionConfiguration",
+                    "lambda:GetFunctionConcurrency",
+                    "lambda:ListTags",
+                    "lambda:PutFunctionConcurrency",
+                    "lambda:TagResource",
+                    "lambda:UntagResource",
+                    "lambda:UpdateFunctionCode",
+                    "lambda:UpdateFunctionConfiguration",
+                ),
+                {},
+            ),
+            (
+                "2 State Machines: create",
+                SAMPLE_STATE_MACHINE_ARN,
+                ("states:CreateStateMachine",),
+                request_tags,
+            ),
+            (
+                "2 State Machines, 2 Versions y 2 Aliases: lifecycle",
+                SAMPLE_STATE_MACHINE_ARN,
+                (
+                    "states:CreateStateMachineAlias",
+                    "states:DeleteStateMachine",
+                    "states:DeleteStateMachineAlias",
+                    "states:DeleteStateMachineVersion",
+                    "states:DescribeStateMachine",
+                    "states:DescribeStateMachineAlias",
+                    "states:ListStateMachineAliases",
+                    "states:ListStateMachineVersions",
+                    "states:ListTagsForResource",
+                    "states:PublishStateMachineVersion",
+                    "states:TagResource",
+                    "states:UntagResource",
+                    "states:UpdateStateMachine",
+                    "states:UpdateStateMachineAlias",
+                ),
+                {},
+            ),
+            (
+                "3 IAM policies",
+                SAMPLE_ROLE_ARN,
+                (
+                    "iam:DeleteRolePolicy",
+                    "iam:GetRolePolicy",
+                    "iam:PutRolePolicy",
+                ),
+                {},
+            ),
+            (
+                "1 Instance Profile",
+                SAMPLE_PROFILE_ARN,
+                (
+                    "iam:AddRoleToInstanceProfile",
+                    "iam:CreateInstanceProfile",
+                    "iam:DeleteInstanceProfile",
+                    "iam:GetInstanceProfile",
+                    "iam:RemoveRoleFromInstanceProfile",
+                ),
+                {},
+            ),
+            (
+                "4 security-group rules",
+                SAMPLE_SECURITY_GROUP_ARN,
+                (
+                    "ec2:AuthorizeSecurityGroupEgress",
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupEgress",
+                    "ec2:RevokeSecurityGroupIngress",
+                ),
+                saga_security_group,
+            ),
+        )
+        for label, resource, actions, context in cases:
+            for action in actions:
+                self.assertTrue(
+                    allows(execution, action, resource, context),
+                    f"CfnExecution bloquea {label}: {action}",
+                )
+                self.assertTrue(
+                    allows(boundary, action, resource, context),
+                    f"Boundary bloquea {label}: {action}",
+                )
+                self.assertTrue(
+                    effectively_allows(
+                        execution, boundary, action, resource, context
+                    ),
+                    f"Interseccion bloquea {label}: {action}",
+                )
+
+        for service in (
+            "lambda.amazonaws.com",
+            "states.amazonaws.com",
+            "ec2.amazonaws.com",
+        ):
+            context = {"iam:PassedToService": service}
+            self.assertTrue(
+                effectively_allows(
+                    execution,
+                    boundary,
+                    "iam:PassRole",
+                    SAMPLE_ROLE_ARN,
+                    context,
+                ),
+                service,
+            )
+
+    def test_effective_intersection_rejects_unrelated_deployment_contexts(
+        self,
+    ) -> None:
+        execution = self.policies["execution"]
+        boundary = self.policies["boundary"]
+        denied = (
+            (
+                "lambda:CreateFunction",
+                SAMPLE_LAMBDA_ARN,
+                {
+                    **{
+                        f"aws:RequestTag/{key}": value
+                        for key, value in REQUIRED_TAGS.items()
+                    },
+                    "aws:RequestTag/Project": "OtroProyecto",
+                },
+            ),
+            (
+                "lambda:CreateFunction",
+                f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:E2-Backend",
+                {
+                    f"aws:RequestTag/{key}": value
+                    for key, value in REQUIRED_TAGS.items()
+                },
+            ),
+            (
+                "iam:PassRole",
+                SAMPLE_ROLE_ARN,
+                {"iam:PassedToService": "ecs.amazonaws.com"},
+            ),
+            (
+                "ec2:AuthorizeSecurityGroupIngress",
+                SAMPLE_SECURITY_GROUP_ARN,
+                {
+                    "ec2:Vpc": f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/vpc-ajena",
+                    "aws:ResourceTag/aws:cloudformation:stack-name": (
+                        "EnergySharkProd-Sagas"
+                    ),
+                },
+            ),
+            (
+                "ec2:DeleteSecurityGroup",
+                SAMPLE_SECURITY_GROUP_ARN,
+                {
+                    "ec2:Vpc": PRODUCTION_VPC_ARN,
+                    "aws:ResourceTag/aws:cloudformation:stack-name": "E2-Production",
+                    "aws:ViaAWSService": "true",
+                },
+            ),
+        )
+        for action, resource, context in denied:
+            self.assertFalse(
+                effectively_allows(
+                    execution, boundary, action, resource, context
+                ),
+                action,
+            )
+
+    def test_boundary_change_does_not_grant_ec2_to_other_versioned_policies(
+        self,
+    ) -> None:
+        for name in ("bootstrap", "caller"):
+            self.assertFalse(
+                any(
+                    action.startswith("ec2:")
+                    for action in all_actions(self.policies[name])
+                ),
+                name,
             )
 
     def test_boundary_lists_resources_only_for_sagas_stack(self) -> None:

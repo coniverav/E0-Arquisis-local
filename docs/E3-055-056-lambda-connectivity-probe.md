@@ -28,7 +28,8 @@ redirecciones se rechazan para no reenviar la credencial. Los timeouts son de
 
 ## Prerrequisitos
 
-- AWS CLI y Python 3 disponibles; `pip` necesita descargar dos wheels.
+- AWS CLI y Python 3 disponibles; `pip` necesita descargar las dependencias
+  fijadas de psycopg y `typing-extensions`.
 - Cuenta `521294961974`, región `us-east-2`.
 - Identidad existente con `GetFunctionConfiguration`, `CreateFunction`,
   `InvokeFunction`, `GetFunction`, `ListTags`, `DeleteFunction` e
@@ -61,6 +62,30 @@ El resultado correcto tiene `ok: true`, ambos secretos `AWSCURRENT`,
 PostgreSQL read-only, Wallet/JWKS HTTP 200 y al menos una clave pública. Se
 guarda con modo 0600 como `lambda-connectivity-<UTC>.json`, sin balances,
 credenciales, DSN, JWT ni valores de los secretos.
+
+## Resultado productivo del 29 de noviembre de 2026
+
+El intento con `grupo10` se detuvo en `lambda:GetFunction` por falta de
+permisos. No se amplió IAM: el diagnóstico se ejecutó desde CloudShell con la
+identidad administradora existente.
+
+El primer ZIP llegó correctamente a la Lambda, pero falló en
+`postgres-read-only-select-one` con `ModuleNotFoundError`. La causa fue que el
+probe había incluido `psycopg` y `psycopg-binary`, pero no
+`typing-extensions==4.16.0`, dependencia que sí está fijada en la imagen
+productiva. La Lambda temporal se eliminó y se confirmó
+`ResourceNotFoundException`.
+
+Tras agregar esa dependencia, la segunda ejecución validó ambos secretos
+`AWSCURRENT`, `SELECT 1` en una transacción read-only, Wallet balance HTTP 200
+y su contrato, y JWKS HTTP 200 con una clave válida. La segunda Lambda temporal
+también quedó eliminada con `ResourceNotFoundException`. No se efectuaron
+operaciones económicas ni se modificaron feature flags.
+
+Las respuestas sanitizadas permanecen sólo en el directorio privado local:
+
+- `lambda-connectivity-20261129T213225Z.json`: fallo de dependencia.
+- `lambda-connectivity-20261129T213505Z.json`: validación completa exitosa.
 
 ## Limpieza y recuperación
 

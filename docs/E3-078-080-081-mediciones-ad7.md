@@ -16,9 +16,9 @@ ejecutan consultas de lectura.
 | Evidencia | Estado |
 | --- | --- |
 | `cdk synth` de los tres stacks | Ejecutado; conteo de recursos abajo |
-| Vista previa de change set (E3-078) | Herramienta probada con cliente falso; corrida real pendiente de credenciales |
+| Vista previa de change set (E3-078) | Ejecutada contra AWS el 2026-11-30 (97 recursos, change set eliminado) |
 | Consulta AD7 sobre PostgreSQL (E3-080/E3-081) | Ejecutada contra un PostgreSQL 16 efímero con datos sintéticos |
-| Medición sobre datos productivos | **Pendiente.** Requiere `DATABASE_URL` del entorno real |
+| Medición sobre datos productivos | Ejecutada el 2026-11-30: 2773 ciclos cerrados, `FAIL` (47 abiertas) |
 
 La corrida con datos sintéticos valida el esquema, las consultas y los dos
 caminos (cumple y no cumple). No es evidencia de producción y no se presenta como
@@ -133,6 +133,70 @@ Ciclos cerrados: 0 · sagas: 0 · reservas revisadas: 0 · FAIL
 
 Los tres casos devuelven el código de salida esperado: 0 cuando cumple, 1 cuando
 no cumple o no hay datos.
+
+## Corrida en producción (2026-11-30)
+
+Credenciales de la cuenta `521294961974`, región `us-east-2`, base de datos del
+entorno de producción leída a través de un túnel SSH al puerto local del
+contenedor `db`. Solo consultas `SELECT`; ninguna escritura.
+
+### E3-078
+
+```text
+Change set: e3078-preview-existing-preview (CREATE)
+Estado: CREATE_COMPLETE
+Recursos: 97
+Por accion: {'Add': 97}
+Stack creado y eliminado por esta corrida: si
+```
+
+Template: `EnergySharkDev-ExistingInfrastructure`, 49469 bytes después de quitar
+el guardia `BootstrapVersion`, por debajo del límite de 51200 y sin necesidad de
+bucket. El change set nunca se ejecutó y el stack `e3078-preview-existing` se
+eliminó al terminar.
+
+### E3-080
+
+```text
+Ciclos cerrados: 2773
+Sagas medidas: 47
+Abiertas fuera de plazo: 47
+Terminadas fuera de plazo: 0
+Terminadas en plazo: 0
+Resultado: FAIL
+```
+
+Las 47 desviaciones son `SELLER`, estado `PENDING_START`, con atrasos entre 842 s
+y 80055 s respecto de `closesAt + 60 s`. Los `cycleId` afectados van de
+`cycle-251689` a `cycle-251755`. Es la deuda del incidente de `AccessDenied` en
+`StartExecution` documentada en `docs/E3-saga-start-iam-y-corte-reintentos.md`:
+las intenciones quedaron sin enviar hasta que se corrigió el permiso.
+
+### E3-081
+
+```text
+Ciclos cerrados: 2773 · Sagas medidas: 47 · Reservas HOLD revisadas: 53
+
+Ejecuciones abiertas despues de closesAt + 60 s | meta 0 | 47 | no
+Reservas HOLD retenidas al cierre                  | meta 0 | 53 | no
+Inicios duplicados por idpk                        | meta 0 |  0 | si
+```
+
+47 de las 53 reservas retenidas se explican por una saga abierta después del
+plazo; las 6 restantes (`cycle-249423`, `cycle-249468`) no tienen saga local que
+las explique.
+
+Dos observaciones que la medición deja visibles y que no se corrigen aquí:
+
+- Step Functions reporta las 47 ejecuciones como `FAILED` con
+  `Seller.ReconciliationRequired`, pero `saga_executions` sigue en
+  `PENDING_START`: falta sincronizar el estado local en el camino de
+  reconciliación.
+- Las 53 reservas `HOLD` de ciclos cerrados necesitan compensación explícita.
+
+Las salidas completas (`json` y `markdown`) quedaron fuera del repositorio, en
+`~/evidencias-e3/`, porque incluyen identificadores de la base productiva. No
+contienen credenciales.
 
 ## Pruebas
 

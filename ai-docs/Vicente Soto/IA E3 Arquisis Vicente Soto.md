@@ -429,3 +429,23 @@ También se documentó que las 29 rutas HTTP existentes siguen detrás de API Ga
 Las pruebas focalizadas aprobaron **26/26**, Connector **198/198 más 12 subtests**, y CDK/Lambda **188/188**. La suite completa de Master aprobó **790 pruebas más 3 subtests**, pero dos fixtures de autenticación encontraron un deadlock al truncar después de la ejecución larga; repetidas aisladamente aprobaron **8/8**. Se registró además un drift preexistente de `alembic check`: las tablas SSE creadas mediante SQL y un índice de callbacks no figuran en `SQLModel.metadata`. `upgrade head` y `alembic current` sí funcionaron; la alineación de metadata quedó como corrección separada, sin ampliar esta PR.
 
 El cambio quedó en la PR Backend **#157**, commit `543f8c7`, dirigida a `develop`. No se publicaron imágenes, no se ejecutaron migraciones productivas, no se modificó API Gateway ni infraestructura AWS y los siete feature flags permanecieron desactivados.
+
+---
+
+# Corrección de callbacks durables de Seller Saga
+
+### Prompt relevante
+
+> "Implementa la corrección de la regresión funcional detectada durante la auditoría de las pruebas integradas E3. El dispatcher durable actual selecciona exclusivamente ejecuciones BUYER y swaps ACCEPTOR, mientras Seller espera callbacks de propuesta y evento terminal. Generaliza la arquitectura vigente sin perder correlación, idempotencia, leases, fencing ni compatibilidad productiva; cubre eventos tempranos, duplicados y fuera de orden, y valida Seller y Buyer con PostgreSQL temporal y AWS/Wallet simulados."
+
+### Resumen de la respuesta y utilidad
+
+La revisión confirmó una regresión de integración. La máquina Seller registra dos esperas con task token: `ProposeSwapAndWait` para `swap-proposed` y `WaitForSellerTerminal` para la liquidación. Sin embargo, el relay durable integrado en `develop` reclamaba únicamente la combinación `BUYER`/`ACCEPTOR`/`TERMINAL`. La implementación genérica anterior no pertenecía a la historia actual, por lo que los eventos Seller persistían correctamente en ledger y reservas, pero no podían reanudar esas esperas en forma productiva y dependían del timeout y la reconciliación.
+
+La solución generalizó el mecanismo Buyer existente en vez de restaurar código histórico. Master ahora reclama callbacks Seller y Buyer sólo después de observar un hecho Wallet durable. Seller `PROPOSAL` exige ejecución Seller, swap Proposer, idpk de ejecución, `swapId`, `expiresAt` y estado `PROPOSED` o posterior; Seller `TERMINAL` exige además un estado terminal persistido. Esto permite recuperar eventos que llegaron antes del token o fuera de orden sin volver a aplicar efectos económicos. Los leases, `FOR UPDATE SKIP LOCKED`, fencing por claim, backoff y estado `AMBIGUOUS` se conservaron.
+
+Connector valida rol, ejecución, idpk, `swapId`, tipo de espera, tipo de evento y outcome antes de invocar `SendTaskSuccess`. El flag productivo conserva el nombre histórico `E3_BUYER_CALLBACK_RELAY_ENABLED`, pero el worker procesa ambos roles; no se añadió un octavo flag ni un permiso IAM nuevo. La ASL Seller agrega `correlationIdpk` al token terminal. Para ejecuciones ya iniciadas con la versión anterior existe un fallback acotado al mismo Seller, registro Proposer y `swapId`, sin aceptar correlaciones ambiguas.
+
+Las pruebas nuevas cubren propuesta, terminal, HTTP 202 no terminal, eventos tempranos, duplicados, orden invertido, token antiguo, correlación inválida, expiración, recuperación de lease y fencing. Aprobaron **19/19 pruebas focalizadas Seller/Buyer**, **797/797 pruebas de Master más 3 subtests**, **204/204 pruebas de Connector más 12 subtests** y **189/189 pruebas CDK/Lambda**. La síntesis offline de `EnergySharkProd-Sagas` mantuvo **76 recursos**. La primera corrida extensa se descartó porque dos runners huérfanos compartieron la misma base temporal y produjeron deadlocks; después de eliminarlos, la repetición aislada fue completamente exitosa.
+
+El cambio técnico quedó en la rama `fix/e3-seller-saga-callbacks`, commit local `ea20b96`. No se accedió a producción ni se ejecutaron operaciones Wallet, RabbitMQ o AWS. Para actualizar producción se requieren nuevas imágenes de Master y Connector y una nueva versión/alias de la máquina Seller; no se necesita migración, cambio IAM ni modificación de secretos. El hecho de que los siete flags estén activos en producción proviene del contexto operacional entregado y no fue verificado directamente por el asistente.

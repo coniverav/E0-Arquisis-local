@@ -583,10 +583,16 @@ class SagasStack(Stack):
             assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
             description="StartExecution y callbacks de sagas desde Connector EC2",
         )
+        # AWS evalúa StartExecution con un ARN de alias contra el ARN base de
+        # la máquina. Acotar el permiso solo a los alias produce AccessDenied
+        # en producción (2026-11-30). Se cubren base, alias y versiones.
+        start_targets = []
+        for machine in (self.seller_state_machine, self.buyer_state_machine):
+            start_targets.extend([machine.attr_arn, f"{machine.attr_arn}:*"])
         role.add_to_policy(
             iam.PolicyStatement(
                 actions=["states:StartExecution"],
-                resources=[self.seller_alias.ref, self.buyer_alias.ref],
+                resources=start_targets,
             )
         )
         role.add_to_policy(

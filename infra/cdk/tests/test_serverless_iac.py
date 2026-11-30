@@ -246,8 +246,26 @@ class ServerlessInfrastructureTest(unittest.TestCase):
                     self.assertEqual(
                         resources,
                         [
-                            {"Ref": "SellerStateMachineAlias"},
-                            {"Ref": "BuyerStateMachineAlias"},
+                            {"Fn::GetAtt": ["SellerStateMachine", "Arn"]},
+                            {
+                                "Fn::Join": [
+                                    "",
+                                    [
+                                        {"Fn::GetAtt": ["SellerStateMachine", "Arn"]},
+                                        ":*",
+                                    ],
+                                ]
+                            },
+                            {"Fn::GetAtt": ["BuyerStateMachine", "Arn"]},
+                            {
+                                "Fn::Join": [
+                                    "",
+                                    [
+                                        {"Fn::GetAtt": ["BuyerStateMachine", "Arn"]},
+                                        ":*",
+                                    ],
+                                ]
+                            },
                         ],
                     )
                 if "secretsmanager:GetSecretValue" in actions:

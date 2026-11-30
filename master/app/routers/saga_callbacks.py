@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from sqlmodel import Session
 
 from ..database import get_session
-from ..services.buyer_callback_dispatch import claim_buyer_callbacks, finish_buyer_callback
+from ..services.saga_callback_dispatch import claim_saga_callbacks, finish_saga_callback
 
 router = APIRouter(prefix="/internal/saga-callbacks", tags=["internal"])
 
@@ -24,7 +24,7 @@ class CallbackResultIn(BaseModel):
 
 @router.post("/claims")
 def claim_callbacks(payload: CallbackClaimIn, session: Session = Depends(get_session)):
-    rows = claim_buyer_callbacks(session, limit=payload.limit, lease_seconds=payload.leaseSeconds)
+    rows = claim_saga_callbacks(session, limit=payload.limit, lease_seconds=payload.leaseSeconds)
     session.commit()
     # Este recurso está reservado a la red interna de Connector, como outbox-relay.
     # Los tokens no deben aparecer en logs ni endpoints de auditoría públicos.
@@ -34,7 +34,7 @@ def claim_callbacks(payload: CallbackClaimIn, session: Session = Depends(get_ses
 @router.post("/{token_id}/result")
 def finish_callback(token_id: int, payload: CallbackResultIn,
                     session: Session = Depends(get_session)):
-    changed = finish_buyer_callback(
+    changed = finish_saga_callback(
         session, token_id=token_id, claim_token=payload.claimToken,
         outcome=payload.outcome, retry_seconds=payload.retrySeconds,
     )

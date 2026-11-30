@@ -280,6 +280,7 @@
         "Payload": {
           "taskToken.$": "$$.Task.Token",
           "sagaExecutionId.$": "$.sagaExecutionId",
+          "correlationIdpk.$": "$.idpk",
           "swapId.$": "$.proposalDetails.swapId",
           "waitType": "TERMINAL",
           "timeoutAt.$": "$.timeoutAt"

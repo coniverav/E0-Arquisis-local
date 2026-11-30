@@ -10,7 +10,9 @@ from sqlmodel import Session
 from ..database import get_session
 from ..models import OutboundMessage
 from ..services.operational_rate_limits import reserve as reserve_rate_limit
-from ..services.outbox_claims import claim_batch, finish_claim
+from ..services.outbox_claims import (
+    claim_batch, expire_unstartable_saga_starts, finish_claim,
+)
 from ..services.negotiation_report_dispatch import (
     mark_negotiation_report_sent, expire_report_dispatches, report_relay_enabled,
 )
@@ -85,6 +87,10 @@ def claim_outbox(
         now = datetime.now(timezone.utc)
         expire_report_dispatches(session, now)
         expire_offer_dispatches(session, now=now)
+    else:
+        # Un SAGA_START que ya no puede iniciar se cierra antes de reclamar;
+        # así no compite por el lease ni se reintenta para siempre.
+        expire_unstartable_saga_starts(session, now=datetime.now(timezone.utc))
     rows = claim_batch(
         session,
         worker_id=payload.workerId,

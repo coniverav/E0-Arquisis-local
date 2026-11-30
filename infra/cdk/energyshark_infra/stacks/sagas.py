@@ -573,6 +573,10 @@ class SagasStack(Stack):
         return machine, alias
 
     def _create_connector_role(self) -> iam.Role:
+        # Este rol y su instance profile no se adjuntan a la EC2: una instancia
+        # admite un solo perfil y ya usa `ApplicationInstanceRole` del stack
+        # ExistingInfrastructure. Los permisos `states:*` del connector viven
+        # ahí; si se cambian, replicarlos en ese rol o el relay no inicia sagas.
         role = iam.Role(
             self,
             "ConnectorSagaRole",

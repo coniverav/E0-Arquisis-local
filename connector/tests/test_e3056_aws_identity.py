@@ -157,11 +157,13 @@ def test_denied_callback_is_recorded_as_retry(monkeypatch):
             {"Error": {"Code": "AccessDeniedException"}}, "SendTaskSuccess",
         )),
     )
-    monkeypatch.setattr(relay, "claim_buyer_callback_items", AsyncMock(return_value=[item]))
+    item.update(role="BUYER", waitType="TERMINAL", correlationIdpk="op-1",
+                eventType="swap-settled")
+    monkeypatch.setattr(relay, "claim_saga_callback_items", AsyncMock(return_value=[item]))
     finish = AsyncMock(return_value=True)
-    monkeypatch.setattr(relay, "finish_buyer_callback_item", finish)
+    monkeypatch.setattr(relay, "finish_saga_callback_item", finish)
     monkeypatch.setattr(relay.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
-        asyncio.run(relay.buyer_callback_relay_forever(http_timeout=1, reconnect_seconds=1))
+        asyncio.run(relay.saga_callback_relay_forever(http_timeout=1, reconnect_seconds=1))
     finish.assert_awaited_once()
     assert finish.await_args.kwargs["outcome"] == "RETRY"

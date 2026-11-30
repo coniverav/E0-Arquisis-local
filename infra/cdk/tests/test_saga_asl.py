@@ -132,6 +132,15 @@ class SellerSagaDefinitionTest(unittest.TestCase):
         self.assertIn("WalletRateLimited", retry_errors)
         self.assertNotIn("swapToken", json.dumps(self.seller))
 
+    def test_seller_terminal_callback_carries_full_durable_correlation(self) -> None:
+        payload = self.seller["States"]["WaitForSellerTerminal"][
+            "Parameters"
+        ]["Payload"]
+        self.assertEqual(payload["sagaExecutionId.$"], "$.sagaExecutionId")
+        self.assertEqual(payload["correlationIdpk.$"], "$.idpk")
+        self.assertEqual(payload["swapId.$"], "$.proposalDetails.swapId")
+        self.assertEqual(payload["waitType"], "TERMINAL")
+
 
 class BuyerSagaDefinitionTest(unittest.TestCase):
     def setUp(self) -> None:

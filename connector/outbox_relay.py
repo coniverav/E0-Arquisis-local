@@ -60,8 +60,14 @@ def saga_relay_enabled() -> bool:
     return _enabled("E3_SAGA_OUTBOX_RELAY_ENABLED")
 
 
-def buyer_callback_relay_enabled() -> bool:
+def saga_callback_relay_enabled() -> bool:
+    """El flag historico buyer habilita ahora callbacks de ambas sagas."""
     return _enabled("E3_BUYER_CALLBACK_RELAY_ENABLED")
+
+
+def buyer_callback_relay_enabled() -> bool:
+    """Alias compatible con despliegues y tests anteriores."""
+    return saga_callback_relay_enabled()
 
 
 def _worker_id(kind: str) -> str:
@@ -373,7 +379,7 @@ async def saga_relay_forever(*, http_timeout: float, reconnect_seconds: float) -
             await asyncio.sleep(reconnect_seconds)
 
 
-async def claim_buyer_callback_items(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+async def claim_saga_callback_items(client: httpx.AsyncClient) -> list[dict[str, Any]]:
     _validate_master_origin(CALLBACK_CLAIM_URL)
     response = await client.post(CALLBACK_CLAIM_URL, json={
         "limit": BATCH_SIZE, "leaseSeconds": 15,
@@ -385,7 +391,7 @@ async def claim_buyer_callback_items(client: httpx.AsyncClient) -> list[dict[str
     return items
 
 
-async def finish_buyer_callback_item(
+async def finish_saga_callback_item(
     client: httpx.AsyncClient, item: dict[str, Any], *,
     outcome: Literal["SUCCEEDED", "RETRY", "AMBIGUOUS"],
 ) -> bool:
@@ -399,34 +405,53 @@ async def finish_buyer_callback_item(
     return True
 
 
-def send_buyer_callback_once(item: dict[str, Any], *, stepfunctions=None) -> None:
-    """Enviar exclusivamente estado terminal persistido; jamás HTTP 202."""
+def send_saga_callback_once(item: dict[str, Any], *, stepfunctions=None) -> None:
+    """Envia solo un hecho Wallet persistido y estrictamente correlacionado."""
+    role = item.get("role")
+    wait_type = item.get("waitType")
+    outcome = item.get("outcome")
+    expected_event = {
+        "PROPOSED": "swap-proposed",
+        "SETTLED": "swap-settled",
+        "REJECTED": "swap-rejected",
+        "EXPIRED": "swap-expired",
+        "CANCELLED": "swap-cancelled",
+    }.get(outcome)
     if (not isinstance(item.get("sagaExecutionId"), str) or not item["sagaExecutionId"]
+            or item.get("correlationIdpk") != item["sagaExecutionId"]
             or type(item.get("id")) is not int or item["id"] <= 0
             or not isinstance(item.get("taskToken"), str) or not item["taskToken"]
             or not isinstance(item.get("claimToken"), str) or not item["claimToken"]
             or not isinstance(item.get("swapId"), str) or not item["swapId"]
-            or item.get("outcome") not in {"SETTLED", "REJECTED", "EXPIRED", "CANCELLED"}):
-        raise ValueError("INVALID_BUYER_CALLBACK_ITEM")
-    output = json.dumps({"outcome": item["outcome"], "swapId": item["swapId"]},
-                        separators=(",", ":"))
+            or role not in {"BUYER", "SELLER"}
+            or expected_event is None or item.get("eventType") != expected_event
+            or wait_type not in {"PROPOSAL", "TERMINAL"}
+            or (wait_type == "PROPOSAL" and (role != "SELLER" or outcome != "PROPOSED"))
+            or (wait_type == "TERMINAL" and outcome == "PROPOSED")):
+        raise ValueError("INVALID_SAGA_CALLBACK_ITEM")
+    output_data = {"outcome": outcome, "swapId": item["swapId"]}
+    if wait_type == "PROPOSAL":
+        if not isinstance(item.get("expiresAt"), str) or not item["expiresAt"]:
+            raise ValueError("INVALID_SAGA_CALLBACK_ITEM")
+        output_data["expiresAt"] = item["expiresAt"]
+    output = json.dumps(output_data, separators=(",", ":"))
     (stepfunctions or _stepfunctions_client()).send_task_success(
         taskToken=item["taskToken"], output=output,
     )
 
 
-async def buyer_callback_relay_forever(*, http_timeout: float,
-                                       reconnect_seconds: float) -> None:
+async def saga_callback_relay_forever(*, http_timeout: float,
+                                      reconnect_seconds: float) -> None:
     """Relay opt-in en EC2, independiente de la transacción Wallet/ledger."""
     stepfunctions = _stepfunctions_client()
     while True:
         try:
             async with httpx.AsyncClient(timeout=http_timeout, trust_env=False, follow_redirects=False) as client:
                 while True:
-                    items = await claim_buyer_callback_items(client)
+                    items = await claim_saga_callback_items(client)
                     for item in items:
                         try:
-                            await asyncio.to_thread(send_buyer_callback_once, item,
+                            await asyncio.to_thread(send_saga_callback_once, item,
                                                     stepfunctions=stepfunctions)
                         except Exception as exc:
                             code = _aws_error_code(exc)
@@ -435,22 +460,59 @@ async def buyer_callback_relay_forever(*, http_timeout: float,
                             kind = ("AMBIGUOUS" if code in {
                                 "TaskDoesNotExist", "TaskTimedOut", "InvalidToken"
                             } else "RETRY")
-                            logger.warning("Callback buyer sin confirmar id=%s error=%s",
+                            logger.warning("Callback saga sin confirmar id=%s error=%s",
                                            item.get("id"), _safe_error(exc))
                             try:
-                                await finish_buyer_callback_item(client, item, outcome=kind)
+                                await finish_saga_callback_item(client, item, outcome=kind)
                             except Exception:
-                                logger.exception("No se pudo registrar callback buyer id=%s", item.get("id"))
+                                logger.exception("No se pudo registrar callback saga id=%s", item.get("id"))
                         else:
                             try:
-                                await finish_buyer_callback_item(client, item, outcome="SUCCEEDED")
+                                await finish_saga_callback_item(client, item, outcome="SUCCEEDED")
                             except Exception:
                                 # Lease permitirá detectar/reintentar; jamás
                                 # marcar localmente AWS confirmado sin ACK.
-                                logger.exception("Confirmación callback buyer perdida id=%s", item.get("id"))
+                                logger.exception("Confirmación callback saga perdida id=%s", item.get("id"))
                     await asyncio.sleep(POLL_SECONDS)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Relay callback buyer interrumpido (%s)", _safe_error(exc))
+            logger.warning("Relay callback saga interrumpido (%s)", _safe_error(exc))
             await asyncio.sleep(reconnect_seconds)
+
+
+async def claim_buyer_callback_items(client: httpx.AsyncClient) -> list[dict[str, Any]]:
+    """Alias de compatibilidad para el endpoint interno existente."""
+    return await claim_saga_callback_items(client)
+
+
+async def finish_buyer_callback_item(
+    client: httpx.AsyncClient, item: dict[str, Any], *,
+    outcome: Literal["SUCCEEDED", "RETRY", "AMBIGUOUS"],
+) -> bool:
+    return await finish_saga_callback_item(client, item, outcome=outcome)
+
+
+def send_buyer_callback_once(item: dict[str, Any], *, stepfunctions=None) -> None:
+    """Adaptador para callers buyer anteriores a la generalizacion."""
+    enriched = {
+        "role": "BUYER", "waitType": "TERMINAL",
+        "correlationIdpk": item.get("sagaExecutionId"),
+        "eventType": {
+            "SETTLED": "swap-settled", "REJECTED": "swap-rejected",
+            "EXPIRED": "swap-expired", "CANCELLED": "swap-cancelled",
+        }.get(item.get("outcome")),
+        **item,
+    }
+    try:
+        send_saga_callback_once(enriched, stepfunctions=stepfunctions)
+    except ValueError as exc:
+        raise ValueError("INVALID_BUYER_CALLBACK_ITEM") from exc
+
+
+async def buyer_callback_relay_forever(*, http_timeout: float,
+                                       reconnect_seconds: float) -> None:
+    """Alias historico; el worker actual procesa buyer y seller."""
+    await saga_callback_relay_forever(
+        http_timeout=http_timeout, reconnect_seconds=reconnect_seconds,
+    )

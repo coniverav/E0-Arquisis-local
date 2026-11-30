@@ -114,7 +114,8 @@ Después de observar E2 estable con el esquema E3:
    `master`, `master2` y `connector`. El modo del Connector es excluyente, y
    los filtros de Master evitan que dispatcher E2 y relay reclamen la misma fila.
 2. Activar `E3_SAGA_OUTBOX_RELAY_ENABLED` y
-   `E3_BUYER_CALLBACK_RELAY_ENABLED` en Connector; sin roles activos no generan
+   `E3_BUYER_CALLBACK_RELAY_ENABLED` en Connector (nombre histórico; procesa
+   callbacks buyer y seller); sin roles activos no generan
    operaciones económicas.
 3. Activar primero `E3_SELLER_SAGA_ENABLED`, observar una ejecución terminal y
    reservas; luego activar `E3_BUYER_SAGA_ENABLED`. Recrear API y scheduler al

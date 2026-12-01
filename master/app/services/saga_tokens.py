@@ -109,7 +109,11 @@ def attach_execution_arn(
     if owner is not None and owner.id != execution.id:
         raise SagaCorrelationError("La ejecución AWS ya pertenece a otra saga")
     execution.execution_arn = execution_arn
-    execution.status = "RUNNING"
+    # Una reconciliación tardía puede descubrir el ARN después de que una
+    # Lambda finalizadora ya cerró el estado local. Adjuntar identidad no debe
+    # reabrir una saga terminal.
+    if execution.status not in TERMINAL_SAGA_STATUSES:
+        execution.status = "RUNNING"
     execution.updated_at = now
     session.add(execution)
 

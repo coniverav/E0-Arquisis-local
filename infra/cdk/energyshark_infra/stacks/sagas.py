@@ -579,10 +579,19 @@ class SagasStack(Stack):
             assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
             description="StartExecution y callbacks de sagas desde Connector EC2",
         )
+        # Step Functions autoriza un ARN calificado contra el ARN base. La
+        # condición impide iniciar la revisión no calificada, otra versión u
+        # otro alias, aunque el Connector continúa enviando el alias :live.
         role.add_to_policy(
             iam.PolicyStatement(
                 actions=["states:StartExecution"],
-                resources=[self.seller_alias.ref, self.buyer_alias.ref],
+                resources=[
+                    self.seller_state_machine.attr_arn,
+                    self.buyer_state_machine.attr_arn,
+                ],
+                conditions={
+                    "StringEquals": {"states:StateMachineQualifier": "live"}
+                },
             )
         )
         role.add_to_policy(

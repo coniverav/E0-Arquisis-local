@@ -10,6 +10,7 @@ from pamqp.commands import Basic
 from outbox_relay import (
     SagaIdentityMismatch,
     broker_relay_enabled,
+    describe_saga_execution,
     publish_broker_item,
     saga_relay_enabled,
     start_execution_once,
@@ -59,6 +60,7 @@ def saga_item():
         "stateMachineArn": MACHINE,
         "executionName": idpk,
         "executionInput": json.dumps(value, sort_keys=True, separators=(",", ":")),
+        "sagaDeadlineAt": "2099-01-01T00:00:00Z",
     }
 
 
@@ -153,6 +155,7 @@ def test_existing_execution_is_correlated_only_when_identity_matches():
                 "stateMachineArn": MACHINE,
                 "name": item["idpk"],
                 "input": item["executionInput"],
+                "status": "RUNNING",
             }
 
     assert start_execution_once(item, stepfunctions=Client()) == expected
@@ -174,6 +177,37 @@ def test_existing_execution_with_other_input_is_never_adopted():
 
     with pytest.raises(SagaIdentityMismatch):
         start_execution_once(item, stepfunctions=Client())
+
+
+class DoesNotExist(Exception):
+    response = {"Error": {"Code": "ExecutionDoesNotExist"}}
+
+
+def test_expired_execution_is_described_without_starting_again():
+    item = saga_item()
+    expected = MACHINE.replace(":stateMachine:", ":execution:") + f":{item['idpk']}"
+    item["sagaDeadlineAt"] = "2000-01-01T00:00:00Z"
+    client = SimpleNamespace(
+        describe_execution=lambda **kwargs: {
+            "stateMachineArn": MACHINE,
+            "name": item["idpk"],
+            "input": item["executionInput"],
+            "status": "RUNNING",
+        },
+    )
+    assert describe_saga_execution(item, stepfunctions=client) == (
+        expected, "RUNNING",
+    )
+
+
+def test_missing_execution_is_evidence_only_after_describe():
+    item = saga_item()
+
+    class Client:
+        def describe_execution(self, **kwargs):
+            raise DoesNotExist()
+
+    assert describe_saga_execution(item, stepfunctions=Client()) is None
 
 
 def test_relays_remain_disabled_by_default(monkeypatch):

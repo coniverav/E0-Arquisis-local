@@ -19,7 +19,8 @@ SELLER = "arn:aws:states:us-east-1:123456789012:stateMachine:seller:live"
 def intent(monkeypatch):
     monkeypatch.setenv("E3_SELLER_STATE_MACHINE_ARN", SELLER)
     return dict(stateMachineArn=SELLER, executionName="op-1", idpk="op-1",
-                executionInput=json.dumps(dict(idpk="op-1", role="SELLER")))
+                executionInput=json.dumps(dict(idpk="op-1", role="SELLER")),
+                sagaDeadlineAt="2099-01-01T00:00:00Z")
 
 
 @pytest.mark.parametrize("destination", [
@@ -122,7 +123,7 @@ def test_alias_replay_uses_unqualified_execution_arn(intent):
     )
     client.describe_execution.return_value = dict(
         stateMachineArn=SELLER.removesuffix(":live"), name="op-1",
-        input=intent["executionInput"],
+        input=intent["executionInput"], status="RUNNING",
     )
     assert relay.start_execution_once(intent, stepfunctions=client) == candidate
     client.describe_execution.assert_called_once_with(executionArn=candidate)

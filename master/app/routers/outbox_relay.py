@@ -10,7 +10,16 @@ from sqlmodel import Session
 from ..database import get_session
 from ..models import OutboundMessage
 from ..services.operational_rate_limits import reserve as reserve_rate_limit
-from ..services.outbox_claims import claim_batch, finish_claim
+from ..services.outbox_claims import (
+    claim_batch, finish_claim,
+)
+from ..services.saga_start_recovery import (
+    NOT_FOUND_EVIDENCE,
+    NOT_FOUND_RECHECK_SECONDS,
+    SagaStartResolutionUnsafe,
+    resolve_expired_saga_start_not_found,
+    saga_start_deadline,
+)
 from ..services.negotiation_report_dispatch import (
     mark_negotiation_report_sent, expire_report_dispatches, report_relay_enabled,
 )
@@ -31,13 +40,18 @@ class RelayClaimIn(BaseModel):
 
 class RelayResultIn(BaseModel):
     claimToken: str = Field(min_length=1, max_length=128)
-    outcome: Literal["PUBLISHED", "STARTED", "FAILED"]
+    outcome: Literal[
+        "PUBLISHED", "STARTED", "FAILED", "EXECUTION_NOT_FOUND"
+    ]
     error: str | None = Field(default=None, max_length=2000)
     retryAfterSeconds: int | None = Field(default=None, ge=1, le=60)
     executionArn: str | None = Field(default=None, max_length=2048)
+    executionStatus: Literal[
+        "RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"
+    ] | None = None
 
 
-def _claimed(row: OutboundMessage) -> dict:
+def _claimed(row: OutboundMessage, *, saga_deadline: datetime | None = None) -> dict:
     base = {
         "id": row.id,
         "claimToken": row.claim_token,
@@ -61,6 +75,7 @@ def _claimed(row: OutboundMessage) -> dict:
             "stateMachineArn": row.state_machine_arn,
             "executionName": row.execution_name,
             "executionInput": row.execution_input,
+            "sagaDeadlineAt": saga_deadline,
         })
     return base
 
@@ -113,7 +128,16 @@ def claim_outbox(
             )
         else:
             deliverable.append(row)
-    result = [_claimed(row) for row in deliverable]
+    result = [
+        _claimed(
+            row,
+            saga_deadline=(
+                saga_start_deadline(session, row)
+                if row.delivery_kind == "STEP_FUNCTIONS" else None
+            ),
+        )
+        for row in deliverable
+    ]
     session.commit()
     return {"items": result}
 
@@ -130,6 +154,54 @@ def finish_outbox(
         now + timedelta(seconds=payload.retryAfterSeconds)
         if payload.retryAfterSeconds is not None else None
     )
+    if payload.outcome == "EXECUTION_NOT_FOUND":
+        row = session.get(OutboundMessage, row_id)
+        if row is None:
+            session.rollback()
+            raise HTTPException(status_code=409, detail="STALE_OUTBOX_CLAIM")
+        try:
+            if row.last_error == NOT_FOUND_EVIDENCE:
+                changed = resolve_expired_saga_start_not_found(
+                    session,
+                    row_id=row_id,
+                    claim_token=payload.claimToken,
+                    now=now,
+                )
+                result_status = "EXPIRED_NOT_STARTED"
+            else:
+                changed = finish_claim(
+                    session,
+                    row_id=row_id,
+                    claim_token=payload.claimToken,
+                    outcome="FAILED",
+                    error=NOT_FOUND_EVIDENCE,
+                    retry_at=now + timedelta(seconds=NOT_FOUND_RECHECK_SECONDS),
+                    now=now,
+                )
+                result_status = "NOT_FOUND_RECHECK_REQUIRED"
+        except (ValueError, SagaStartResolutionUnsafe) as exc:
+            session.rollback()
+            changed = finish_claim(
+                session,
+                row_id=row_id,
+                claim_token=payload.claimToken,
+                outcome="FAILED",
+                error=f"SAGA_START_RECONCILIATION_PENDING:{exc}",
+                retry_at=now + timedelta(seconds=NOT_FOUND_RECHECK_SECONDS),
+                now=now,
+            )
+            if not changed:
+                session.rollback()
+                raise HTTPException(
+                    status_code=409, detail="STALE_OUTBOX_CLAIM"
+                ) from exc
+            session.commit()
+            return {"status": "RECONCILIATION_PENDING", "updated": True}
+        if not changed:
+            session.rollback()
+            raise HTTPException(status_code=409, detail="STALE_OUTBOX_CLAIM")
+        session.commit()
+        return {"status": result_status, "updated": True}
     try:
         changed = finish_claim(
             session,
@@ -139,6 +211,7 @@ def finish_outbox(
             error=payload.error,
             retry_at=retry_at,
             execution_arn=payload.executionArn,
+            execution_status=payload.executionStatus,
             now=now,
         )
     except ValueError as exc:

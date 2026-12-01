@@ -133,9 +133,12 @@ async def finish_item(
     client: httpx.AsyncClient,
     item: dict[str, Any],
     *,
-    outcome: Literal["PUBLISHED", "STARTED", "FAILED"],
+    outcome: Literal[
+        "PUBLISHED", "STARTED", "FAILED", "EXECUTION_NOT_FOUND"
+    ],
     error: str | None = None,
     execution_arn: str | None = None,
+    execution_status: str | None = None,
 ) -> bool:
     body: dict[str, Any] = {
         "claimToken": item["claimToken"],
@@ -146,6 +149,8 @@ async def finish_item(
         body["retryAfterSeconds"] = _retry_seconds(item)
     if execution_arn is not None:
         body["executionArn"] = execution_arn
+    if execution_status is not None:
+        body["executionStatus"] = execution_status
     _validate_master_origin(RESULT_URL)
     response = await client.post(f"{RESULT_URL}/{item['id']}/result", json=body)
     if response.status_code == 409:
@@ -209,6 +214,77 @@ def _execution_arn(machine_arn: str, execution_name: str) -> str:
     return base.replace(":stateMachine:", ":execution:") + f":{execution_name}"
 
 
+def _validated_saga_intent(item: dict[str, Any]) -> tuple[str, str, str, dict]:
+    machine_arn = item.get("stateMachineArn")
+    name = item.get("executionName")
+    serialized = item.get("executionInput")
+    if (
+        not isinstance(machine_arn, str)
+        or not isinstance(name, str)
+        or name != item.get("idpk")
+        or not isinstance(serialized, str)
+    ):
+        raise ValueError("INVALID_SAGA_OUTBOX_INTENT")
+    decoded = json.loads(serialized)
+    if not isinstance(decoded, dict) or decoded.get("idpk") != name:
+        raise ValueError("INVALID_SAGA_EXECUTION_INPUT")
+    role = decoded.get("role")
+    if role not in {"SELLER", "BUYER"}:
+        raise ValueError("INVALID_SAGA_ROLE")
+    configured = os.getenv(f"E3_{role}_STATE_MACHINE_ARN", "").strip()
+    _base_machine_arn(machine_arn)
+    if not configured or machine_arn != configured:
+        raise SagaIdentityMismatch("SAGA_DESTINATION_NOT_ALLOWED")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name):
+        raise ValueError("INVALID_SAGA_EXECUTION_NAME")
+    if decoded.get("sagaExecutionId", name) != name:
+        raise SagaIdentityMismatch("SAGA_EXECUTION_ID_MISMATCH")
+    return machine_arn, name, serialized, decoded
+
+
+def _saga_deadline(item: dict[str, Any]) -> datetime:
+    value = item.get("sagaDeadlineAt")
+    if not isinstance(value, str):
+        raise ValueError("SAGA_DEADLINE_REQUIRED")
+    try:
+        deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("SAGA_DEADLINE_INVALID") from exc
+    if deadline.tzinfo is None or deadline.utcoffset() is None:
+        raise ValueError("SAGA_DEADLINE_TIMEZONE_REQUIRED")
+    return deadline.astimezone(timezone.utc)
+
+
+def describe_saga_execution(
+    item: dict[str, Any], *, stepfunctions=None,
+) -> tuple[str, str] | None:
+    """Busca la ejecución determinista sin iniciar una operación vencida."""
+
+    machine_arn, name, serialized, _ = _validated_saga_intent(item)
+    candidate = _execution_arn(machine_arn, name)
+    client = stepfunctions or _stepfunctions_client()
+    try:
+        known = client.describe_execution(executionArn=candidate)
+    except Exception as exc:
+        if _aws_error_code(exc) == "ExecutionDoesNotExist":
+            return None
+        raise
+    same_machine = (
+        _base_machine_arn(str(known.get("stateMachineArn", "")))
+        == _base_machine_arn(machine_arn)
+    )
+    if (
+        known.get("name") != name
+        or known.get("input") != serialized
+        or not same_machine
+    ):
+        raise SagaIdentityMismatch("EXISTING_EXECUTION_WITH_DIFFERENT_INPUT")
+    status = known.get("status")
+    if status not in {"RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"}:
+        raise ValueError("INVALID_AWS_EXECUTION_STATUS")
+    return candidate, status
+
+
 def _stepfunctions_client():
     import boto3
     from botocore.config import Config
@@ -226,31 +302,9 @@ def _stepfunctions_client():
 def start_execution_once(item: dict[str, Any], *, stepfunctions=None) -> str:
     """Inicia con nombre=idpk o corrobora el replay ya existente."""
 
-    machine_arn = item.get("stateMachineArn")
-    name = item.get("executionName")
-    serialized = item.get("executionInput")
-    if (
-        not isinstance(machine_arn, str)
-        or not isinstance(name, str)
-        or name != item.get("idpk")
-        or not isinstance(serialized, str)
-    ):
-        raise ValueError("INVALID_SAGA_OUTBOX_INTENT")
-    decoded = json.loads(serialized)
-    if not isinstance(decoded, dict) or decoded.get("idpk") != name:
-        raise ValueError("INVALID_SAGA_EXECUTION_INPUT")
-
-    role = decoded.get("role")
-    if role not in {"SELLER", "BUYER"}:
-        raise ValueError("INVALID_SAGA_ROLE")
-    configured = os.getenv(f"E3_{role}_STATE_MACHINE_ARN", "").strip()
-    _base_machine_arn(machine_arn)
-    if not configured or machine_arn != configured:
-        raise SagaIdentityMismatch("SAGA_DESTINATION_NOT_ALLOWED")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name):
-        raise ValueError("INVALID_SAGA_EXECUTION_NAME")
-    if decoded.get("sagaExecutionId", name) != name:
-        raise SagaIdentityMismatch("SAGA_EXECUTION_ID_MISMATCH")
+    machine_arn, name, serialized, _ = _validated_saga_intent(item)
+    if datetime.now(timezone.utc) >= _saga_deadline(item):
+        raise ValueError("SAGA_START_DEADLINE_EXPIRED")
     candidate = _execution_arn(machine_arn, name)
     client = stepfunctions or _stepfunctions_client()
     try:
@@ -262,11 +316,10 @@ def start_execution_once(item: dict[str, Any], *, stepfunctions=None) -> str:
     except Exception as exc:
         if _aws_error_code(exc) != "ExecutionAlreadyExists":
             raise
-        known = client.describe_execution(executionArn=candidate)
-        same_machine = _base_machine_arn(str(known.get("stateMachineArn", ""))) == _base_machine_arn(machine_arn)
-        if known.get("name") != name or known.get("input") != serialized or not same_machine:
-            raise SagaIdentityMismatch("EXECUTION_ALREADY_EXISTS_WITH_DIFFERENT_INPUT") from exc
-        return candidate
+        known = describe_saga_execution(item, stepfunctions=client)
+        if known is None:
+            raise SagaIdentityMismatch("EXECUTION_ALREADY_EXISTS_NOT_FOUND") from exc
+        return known[0]
 
     execution_arn = result.get("executionArn")
     if execution_arn != candidate:
@@ -348,11 +401,26 @@ async def saga_relay_forever(*, http_timeout: float, reconnect_seconds: float) -
                     items = await claim_items(client, kind="STEP_FUNCTIONS", worker_id=worker_id)
                     for item in items:
                         try:
-                            execution_arn = await asyncio.to_thread(
-                                start_execution_once,
-                                item,
-                                stepfunctions=stepfunctions,
-                            )
+                            if datetime.now(timezone.utc) >= _saga_deadline(item):
+                                observed = await asyncio.to_thread(
+                                    describe_saga_execution,
+                                    item,
+                                    stepfunctions=stepfunctions,
+                                )
+                                if observed is None:
+                                    await finish_item(
+                                        client, item,
+                                        outcome="EXECUTION_NOT_FOUND",
+                                    )
+                                    continue
+                                execution_arn, execution_status = observed
+                            else:
+                                execution_arn = await asyncio.to_thread(
+                                    start_execution_once,
+                                    item,
+                                    stepfunctions=stepfunctions,
+                                )
+                                execution_status = None
                         except Exception as exc:
                             logger.warning("Relay saga falló row=%s error=%s", item.get("id"), _safe_error(exc))
                             try:
@@ -366,6 +434,7 @@ async def saga_relay_forever(*, http_timeout: float, reconnect_seconds: float) -
                                     item,
                                     outcome="STARTED",
                                     execution_arn=execution_arn,
+                                    execution_status=execution_status,
                                 )
                             except Exception:
                                 # Un nuevo claim repetirá StartExecution con el

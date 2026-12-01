@@ -61,7 +61,12 @@ RDS, EC2 ni modifica los stacks E2. Los proxies de `docker-compose.prod.yml` se
 ligan a `E3_EC2_PRIVATE_IP`; su valor seguro por defecto es loopback y en
 producción debe reemplazarse explícitamente por la dirección RFC1918 del host.
 
-El rol de Step Functions solo invoca sus Lambdas. El rol de Connector limita `StartExecution` a ambos alias. `DescribeExecution` se acota a las ejecuciones de ambas máquinas. `SendTaskSuccess` y las APIs de entrega de CloudWatch Logs usan `Resource: *` porque AWS no admite delimitarlas por ARN; no hay permisos administrativos.
+El rol de Step Functions solo invoca sus Lambdas. El rol de Connector autoriza
+`StartExecution` sobre los ARN base de ambas máquinas y exige
+`states:StateMachineQualifier=live`; las llamadas siguen usando los alias.
+`DescribeExecution` se acota a las ejecuciones de ambas máquinas.
+`SendTaskSuccess` y las APIs de entrega de CloudWatch Logs usan `Resource: *`
+porque AWS no admite delimitarlas por ARN; no hay permisos administrativos.
 
 La preparación E3-055 sintetiza y despliega únicamente `EnergySharkProd-Sagas`
 con los contextos `environment=prod` y `deploymentScope=sagas`. Este último

@@ -246,9 +246,17 @@ class ServerlessInfrastructureTest(unittest.TestCase):
                     self.assertEqual(
                         resources,
                         [
-                            {"Ref": "SellerStateMachineAlias"},
-                            {"Ref": "BuyerStateMachineAlias"},
+                            {"Fn::GetAtt": ["SellerStateMachine", "Arn"]},
+                            {"Fn::GetAtt": ["BuyerStateMachine", "Arn"]},
                         ],
+                    )
+                    self.assertEqual(
+                        statement["Condition"],
+                        {
+                            "StringEquals": {
+                                "states:StateMachineQualifier": "live"
+                            }
+                        },
                     )
                 if "secretsmanager:GetSecretValue" in actions:
                     self.assertIsInstance(statement["Resource"], dict)
@@ -335,6 +343,17 @@ class ServerlessInfrastructureTest(unittest.TestCase):
         self.assertEqual(set(statements), {
             "states:StartExecution", "states:DescribeExecution", "states:SendTaskSuccess",
         })
+        self.assertEqual(
+            statements["states:StartExecution"]["Resource"],
+            [
+                {"Fn::GetAtt": ["SellerStateMachine", "Arn"]},
+                {"Fn::GetAtt": ["BuyerStateMachine", "Arn"]},
+            ],
+        )
+        self.assertEqual(
+            statements["states:StartExecution"]["Condition"],
+            {"StringEquals": {"states:StateMachineQualifier": "live"}},
+        )
         self.assertEqual(statements["states:SendTaskSuccess"]["Resource"], "*")
         resources = statements["states:DescribeExecution"]["Resource"]
         self.assertEqual(len(resources), 2)
@@ -343,6 +362,38 @@ class ServerlessInfrastructureTest(unittest.TestCase):
             self.assertIn({"Fn::GetAtt": [machine, "Name"]}, parts)
             self.assertEqual(parts[-1], ":*")
             self.assertTrue(any(isinstance(part, str) and ":execution:" in part for part in parts))
+
+    def test_start_execution_allows_only_live_qualifier_on_managed_machines(self):
+        profile, = self.resources("AWS::IAM::InstanceProfile").values()
+        role_ref, = profile["Properties"]["Roles"]
+        policy, = (
+            resource["Properties"]["PolicyDocument"]
+            for resource in self.resources("AWS::IAM::Policy").values()
+            if role_ref in resource["Properties"]["Roles"]
+        )
+        statement, = (
+            entry for entry in policy["Statement"]
+            if entry["Action"] == "states:StartExecution"
+        )
+        machines = {
+            resource["Fn::GetAtt"][0] for resource in statement["Resource"]
+        }
+
+        def allowed(machine: str, qualifier: str | None) -> bool:
+            return (
+                machine in machines
+                and qualifier
+                == statement["Condition"]["StringEquals"][
+                    "states:StateMachineQualifier"
+                ]
+            )
+
+        self.assertTrue(allowed("SellerStateMachine", "live"))
+        self.assertTrue(allowed("BuyerStateMachine", "live"))
+        self.assertFalse(allowed("SellerStateMachine", None))
+        self.assertFalse(allowed("SellerStateMachine", "beta"))
+        self.assertFalse(allowed("SellerStateMachine", "1"))
+        self.assertFalse(allowed("OtherStateMachine", "live"))
 
     def test_describe_scope_allows_only_node_executions(self):
         profile, = self.resources("AWS::IAM::InstanceProfile").values()

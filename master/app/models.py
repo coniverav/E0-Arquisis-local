@@ -1235,6 +1235,35 @@ class WalletStatementEntry(SQLModel, table=True):
     )
 
 
+class WalletStatementSyncState(SQLModel, table=True):
+    """Checkpoint temporal y único para recuperar un statement extenso."""
+
+    __tablename__ = "wallet_statement_sync_state"
+    __table_args__ = (
+        CheckConstraint("singleton_id = 1", name="ck_wallet_statement_sync_singleton"),
+        CheckConstraint(
+            "phase IN ('BACKFILL', 'VERIFY_HEAD')",
+            name="ck_wallet_statement_sync_phase",
+        ),
+    )
+
+    singleton_id: int = Field(default=1, primary_key=True)
+    phase: str = Field(sa_column=Column(String(16), nullable=False))
+    next_cursor: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )
+    full_scan: bool = Field(default=False, nullable=False)
+    pages_processed: int = Field(default=0, nullable=False)
+    entries_seen: int = Field(default=0, nullable=False)
+    entries_persisted: int = Field(default=0, nullable=False)
+    started_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+    updated_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
+
+
 class WalletReconciliation(SQLModel, table=True):
     """Resultado durable de comparar el ledger local con la wallet (E2-044).
 

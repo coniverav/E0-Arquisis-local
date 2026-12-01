@@ -108,11 +108,14 @@ FROM EnergySharkLedgerReconciliation SELECT count(*)
 WHERE status = 'INCOMPLETE' FACET failureReason, fullScan
 ```
 
-Si un barrido completo supera el presupuesto de 100 páginas o falla por un
-error transitorio de Wallet, no se guarda evidencia parcial. El siguiente
-tick usa el solapamiento incremental para recuperar progreso y luego vuelve a
-la cadencia normal de barridos completos. Reiniciar el Scheduler puede causar
-un nuevo intento exhaustivo, pero no modifica datos históricos ni saldos.
+Un historial que no cabe en un tick avanza en chunks de hasta 25 páginas. Los
+asientos confirmados se deduplican por `entryId` y el cursor siguiente queda
+en `wallet_statement_sync_state`; no se crea snapshot ni reconciliación hasta
+alcanzar el final y volver a comprobar la cabeza contra dos páginas conocidas.
+El checkpoint sobrevive reinicios y un 429/502 reintenta el mismo chunk. Como
+el cursor es opaco y no es una fuente de evidencia, un 400/404/422 lo descarta
+y reinicia desde la cabeza conservando los asientos ya confirmados. La fila se
+elimina atómicamente al guardar la conciliación completa.
 
 Prueba segura: ejecutar la conciliación con Wallet fake y una diferencia local
 en PostgreSQL temporal; luego ejecutar un caso `MATCH` para comprobar el cierre.

@@ -493,3 +493,23 @@ Se documentaron consultas NRQL compatibles con los eventos implementados, el cá
 La validación local aprobó **807 pruebas de Master más 3 subtests** sobre PostgreSQL temporal aislado, **207 pruebas de Connector más 12 subtests** y **191 pruebas CDK/Lambda**. Las pruebas focalizadas aprobaron 38 casos de Master, 11 de Connector y 26 de Lambda Wallet; la conciliación se repitió después del último aislamiento defensivo y aprobó 22 casos. La síntesis aislada generó únicamente `EnergySharkProd-Sagas` con los 75 recursos actuales de `develop`, sin modificar constructs ni logical IDs. El contenedor PostgreSQL temporal fue eliminado al finalizar.
 
 El cambio quedó en la PR Backend **#161**, commit `281ddd5`. No se modificaron migraciones, IAM, protocolo, lógica económica ni garantías del Outbox. Para desplegarlo se deben reconstruir Connector, Cycle Scheduler y el asset de las Lambdas; luego corresponde configurar y probar manualmente las cinco alertas y su canal en New Relic.
+
+---
+
+# Recuperación de la conciliación Wallet y alerta de divergencia
+
+### Prompt relevante
+
+> "En producción `GET /statement` excede repetidamente el máximo de páginas, Wallet devuelve ocasionalmente HTTP 502, existen 15.630 reconciliaciones y no se reciben eventos `EnergySharkLedgerReconciliation`. Implementa una corrección urgente y acotada que evite el bloqueo indefinido, no aumente indiscriminadamente el límite, no persista evidencia parcial y emita telemetría segura de los intentos fallidos. Agrega pruebas, valida regresiones y prepara una PR hacia `develop` sin desplegar."
+
+### Resumen de la respuesta y utilidad
+
+La auditoría demostró que el bloqueo era determinista. La conciliación realiza un barrido completo al inicio y cada diez reportes; con **15.630** filas, `prior_reports % 10 == 0` exigía nuevamente un full scan. Al superar el presupuesto de 100 páginas o encontrar un 502 durante ese recorrido, la transacción no guardaba evidencia parcial, pero tampoco avanzaba el contador. Cada tick repetía entonces la misma decisión y nunca alcanzaba el commit ni la emisión de New Relic.
+
+La corrección conserva el límite de 100 páginas y el comportamiento seguro de rollback. Cuando falla un barrido exhaustivo, el Scheduler recuerda el fallo y fuerza el siguiente intento por la ruta incremental existente, con solapamiento desde la cabeza del statement. El estado sólo se limpia después de una conciliación exitosa; por eso un nuevo 502 durante el fallback no reactiva prematuramente el full scan. Una vez recuperado el progreso, vuelve automáticamente la cadencia normal de revisiones exhaustivas.
+
+Los intentos sin evidencia completa ahora publican `EnergySharkLedgerReconciliation` con `status=INCOMPLETE`, `isDivergent=false` y `evidenceSufficient=false`. Se distinguen límite de páginas, rate limit, errores HTTP transitorios, otros errores HTTP, problemas de red y respuestas inválidas mediante códigos de baja cardinalidad. No se incluyen cuerpos, excepciones Wallet, credenciales ni saldos. Los fallos del propio envío a New Relic se elevaron de `DEBUG` a `WARNING`, sin interrumpir el Scheduler.
+
+Las regresiones reproducen el atasco por 100 páginas y el HTTP 502 durante un full scan. Verifican que el primer intento no persiste snapshot ni reconciliación parcial, que el tick siguiente avanza incrementalmente y que la telemetría incompleta nunca se clasifica como divergencia. Aprobaron **35/35 pruebas focalizadas**, **63/63 regresiones Wallet/Scheduler** y la suite completa de Master con **810/810 pruebas más 3 subtests**; quedó solamente el warning conocido de deprecación de Starlette. La base PostgreSQL temporal fue eliminada al terminar y `git diff --check` aprobó.
+
+El cambio quedó en la PR Backend **#162**, commit `d88735d`. No incorpora migraciones ni modifica saldos, ledger, swaps, estrategia, registros históricos o infraestructura. Después del merge se requiere reconstruir la imagen API y recrear exclusivamente `cycle-scheduler`; el primer tick puede informar `INCOMPLETE` y el siguiente debe volver a incrementar `wallet_reconciliations` y emitir una conciliación normal. Como riesgo residual, reiniciar el Scheduler borra el fallback en memoria y provoca un nuevo intento exhaustivo seguro y acotado; los historiales mayores a 100 páginas seguirán generando intentos incompletos periódicos, pero ya no bloquearán indefinidamente el progreso incremental.

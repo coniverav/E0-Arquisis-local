@@ -75,6 +75,8 @@ La consulta de seguimiento del 1 de diciembre de 2026 a las 19:40 de Santiago re
 | `TIMED_OUT` | 39 | 178,19–663,03 s. Los 39 terminaron después del plazo del ciclo. | 39 `RELEASED` |
 | `PENDING_START` | 47 | Sin `terminal_at`. | 47 `HOLD` |
 
+La medición E3-080/E3-081 posterior verificó que las 47 ejecuciones fallidas en AWS comenzaron después de `closesAt + 60 s`. Los 39 `TIMED_OUT` locales corresponden a intenciones vencidas cuya ejecución AWS no se encontró en dos consultas. Al reconstruir el instante del cierre del mercado hubo **93 reservas `HOLD`**. De ellas, 40 se liberaron tarde y 53 seguían retenidas al consultar. [Resultados por ciclo E3-080/E3-081](../qa/E3-080-082-mediciones.md#e3-080--sagas-frente-a-closesat--60-s).
+
 La consulta `DescribeExecution` se cruzó con los ARN registrados en `outbound_messages` para las 50 intenciones `STARTED` de la muestra. Las 3 sagas locales `SETTLED` coinciden con `SUCCEEDED` en AWS y las 47 `PENDING_START` siguen asociadas a `FAILED` con `Seller.ReconciliationRequired`. El cruce confirma que esas 47 quedaron terminales en AWS y seguían abiertas en el registro local.
 
 La operación Seller del ciclo `251761` enlaza el mensaje RabbitMQ, el inicio `STARTED` en outbox, el swap `SETTLED` en Wallet y el asiento `SWAP_SETTLED` del ledger. `DescribeExecution` confirmó **42,706 s** entre el inicio y el fin en AWS. La traza registra reconciliación tras un timeout. Ese tiempo se mide desde el inicio en AWS, mientras que la tabla mide desde la creación de la fila local. La muestra de seguimiento solo contiene Seller. [Traza productiva E3-058/E3-062](../evidence/E3-058-E3-062-saga-productiva.md).

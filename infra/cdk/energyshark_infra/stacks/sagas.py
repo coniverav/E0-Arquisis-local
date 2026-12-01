@@ -573,26 +573,25 @@ class SagasStack(Stack):
         return machine, alias
 
     def _create_connector_role(self) -> iam.Role:
-        # Este rol y su instance profile no se adjuntan a la EC2: una instancia
-        # admite un solo perfil y ya usa `ApplicationInstanceRole` del stack
-        # ExistingInfrastructure. Los permisos `states:*` del connector viven
-        # ahí; si se cambian, replicarlos en ese rol o el relay no inicia sagas.
         role = iam.Role(
             self,
             "ConnectorSagaRole",
             assumed_by=iam.ServicePrincipal("ec2.amazonaws.com"),
             description="StartExecution y callbacks de sagas desde Connector EC2",
         )
-        # AWS evalúa StartExecution con un ARN de alias contra el ARN base de
-        # la máquina. Acotar el permiso solo a los alias produce AccessDenied
-        # en producción (2026-11-30). Se cubren base, alias y versiones.
-        start_targets = []
-        for machine in (self.seller_state_machine, self.buyer_state_machine):
-            start_targets.extend([machine.attr_arn, f"{machine.attr_arn}:*"])
+        # Step Functions autoriza un ARN calificado contra el ARN base. La
+        # condición impide iniciar la revisión no calificada, otra versión u
+        # otro alias, aunque el Connector continúa enviando el alias :live.
         role.add_to_policy(
             iam.PolicyStatement(
                 actions=["states:StartExecution"],
-                resources=start_targets,
+                resources=[
+                    self.seller_state_machine.attr_arn,
+                    self.buyer_state_machine.attr_arn,
+                ],
+                conditions={
+                    "StringEquals": {"states:StateMachineQualifier": "live"}
+                },
             )
         )
         role.add_to_policy(

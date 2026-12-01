@@ -14,17 +14,9 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from ..models import Cycle, OutboundMessage, SagaExecution
-from .saga_tokens import mark_saga_terminal
+from .saga_tokens import attach_execution_arn, mark_saga_terminal
 
 MARKET_TYPES = ("offer", "offer-updated", "offer-withdrawn")
-
-# Tope duro de reclamos por fila. Con el backoff del relay (máximo 30 s) son
-# ~8 minutos de fallo continuo. Un SAGA_START no se corta por `closesAt`
-# porque la intención debe sobrevivir para compensar el HOLD tras el cierre
-# (`test_awaiting_closes_at_does_not_expire_start_intent`); el tope solo
-# detiene un fallo permanente, no una recuperación tardía.
-DEFAULT_MAX_ATTEMPTS = 20
-
 
 def _execution_arn(value: str | None) -> str | None:
     if value is None:
@@ -61,7 +53,6 @@ def claim_batch(
     kinds: tuple[str, ...] = ("BROKER", "STEP_FUNCTIONS"),
     include_reports: bool = True,
     include_offers: bool = True,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
 ) -> list[OutboundMessage]:
     """Reclama filas elegibles bloqueando con FOR UPDATE SKIP LOCKED.
 
@@ -71,8 +62,6 @@ def claim_batch(
         raise ValueError("WORKER_ID_REQUIRED")
     if limit < 1 or limit > 100 or lease_seconds < 1:
         raise ValueError("INVALID_CLAIM_LIMIT_OR_LEASE")
-    if max_attempts < 1:
-        raise ValueError("INVALID_MAX_ATTEMPTS")
     if not kinds or set(kinds) - {"BROKER", "STEP_FUNCTIONS"}:
         raise ValueError("INVALID_DELIVERY_KIND")
     now = _utc(now)
@@ -110,9 +99,17 @@ def claim_batch(
         .where(OutboundMessage.status.in_(("PENDING", "FAILED", "CLAIMED")))
         .where(lease_free)
         .where(or_(OutboundMessage.available_at.is_(None), OutboundMessage.available_at <= now))
-        .where(or_(OutboundMessage.expires_at.is_(None), OutboundMessage.expires_at > now))
-        # Un fallo permanente no puede reintentarse sin fin.
-        .where(OutboundMessage.attempt_count < max_attempts)
+        .where(or_(
+            OutboundMessage.expires_at.is_(None),
+            OutboundMessage.expires_at > now,
+            # Una publicación RabbitMQ vencida no se envía. SAGA_START sí se
+            # reclama para consultar su ARN determinista y reconciliarla; el
+            # Connector no volverá a invocar StartExecution fuera de plazo.
+            and_(
+                OutboundMessage.delivery_kind == "STEP_FUNCTIONS",
+                OutboundMessage.message_type == "SAGA_START",
+            ),
+        ))
         .where(or_(
             OutboundMessage.message_type.not_in(MARKET_TYPES),
             and_(include_offers, ~prior_market_pending),
@@ -134,64 +131,6 @@ def claim_batch(
     return list(candidates)
 
 
-def expire_unstartable_saga_starts(
-    session: Session,
-    *,
-    now: datetime | None = None,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-) -> int:
-    """Cierra intenciones SAGA_START que agotaron sus intentos.
-
-    Un permiso IAM faltante en el host deja `StartExecution` en
-    AccessDenied para siempre: sin este corte el relay reintenta cada 30 s y
-    la saga queda PENDING_START indefinidamente. La fila deja de despacharse
-    y la correlación local pasa a TIMED_OUT, de modo que la deuda se ve en
-    `saga_recovery_health.unresolvedTimedOutOrFailedSwaps` en vez de
-    desaparecer. No libera HOLD ni escribe Wallet: la compensación sigue
-    siendo del barrido de expiración y de la saga.
-
-    Devuelve cuántas intenciones cerró.
-    """
-
-    now = _utc(now)
-    if max_attempts < 1:
-        raise ValueError("INVALID_MAX_ATTEMPTS")
-    rows = session.exec(
-        select(OutboundMessage)
-        .where(
-            OutboundMessage.dispatch_required.is_(True),
-            OutboundMessage.delivery_kind == "STEP_FUNCTIONS",
-            OutboundMessage.message_type == "SAGA_START",
-            OutboundMessage.attempt_count >= max_attempts,
-            # Un claim vigente se respeta: el relay puede estar en el I/O.
-            or_(
-                OutboundMessage.lease_until.is_(None),
-                OutboundMessage.lease_until <= now,
-            ),
-        )
-        .order_by(OutboundMessage.id)
-        .with_for_update(skip_locked=True)
-    ).all()
-
-    for row in rows:
-        row.dispatch_required = False
-        row.status = "FAILED"
-        row.last_error = "SAGA_START_ATTEMPTS_EXHAUSTED"
-        row.completed_at = now
-        row.available_at = None
-        row.lease_owner = None
-        row.claim_token = None
-        row.lease_until = None
-        session.add(row)
-        saga = session.exec(
-            select(SagaExecution).where(SagaExecution.idpk == row.idpk)
-        ).one_or_none()
-        if saga is not None:
-            mark_saga_terminal(session, saga, status="TIMED_OUT", now=now)
-    session.flush()
-    return len(rows)
-
-
 def finish_claim(
     session: Session,
     *,
@@ -200,6 +139,7 @@ def finish_claim(
     outcome: str,
     error: str | None = None,
     execution_arn: str | None = None,
+    execution_status: str | None = None,
     retry_at: datetime | None = None,
     now: datetime | None = None,
 ) -> bool:
@@ -219,6 +159,13 @@ def finish_claim(
         raise ValueError("STARTED_REQUIRES_EXECUTION_ARN")
     if outcome != "STARTED" and execution_arn is not None:
         raise ValueError("EXECUTION_ARN_ONLY_FOR_STARTED")
+    if execution_status is not None and (
+        outcome != "STARTED"
+        or execution_status not in {
+            "RUNNING", "SUCCEEDED", "FAILED", "TIMED_OUT", "ABORTED"
+        }
+    ):
+        raise ValueError("INVALID_EXECUTION_STATUS")
     if retry_at is not None:
         retry_at = _utc(retry_at)
     row = session.exec(select(OutboundMessage).where(OutboundMessage.id == row_id).with_for_update()).first()
@@ -245,6 +192,29 @@ def finish_claim(
             row.published_at = now
         else:
             row.execution_arn = execution_arn
+            saga = session.exec(
+                select(SagaExecution)
+                .where(SagaExecution.idpk == row.idpk)
+                .with_for_update()
+            ).one_or_none()
+            if saga is None:
+                raise ValueError("SAGA_EXECUTION_REQUIRED")
+            saga_was_terminal = saga.status in {
+                "SETTLED", "REJECTED", "COMPENSATED", "TIMED_OUT", "FAILED"
+            }
+            attach_execution_arn(
+                session, saga, execution_arn=execution_arn, now=now
+            )
+            if not saga_was_terminal and execution_status in {
+                "FAILED", "ABORTED", "SUCCEEDED"
+            }:
+                # SUCCEEDED sin terminal local es una inconsistencia observable:
+                # nunca se infiere un resultado económico desde AWS.
+                mark_saga_terminal(session, saga, status="FAILED", now=now)
+                row.last_error = f"AWS_EXECUTION_RECOVERED_{execution_status}"
+            elif not saga_was_terminal and execution_status == "TIMED_OUT":
+                mark_saga_terminal(session, saga, status="TIMED_OUT", now=now)
+                row.last_error = "AWS_EXECUTION_RECOVERED_TIMED_OUT"
     row.lease_owner = None
     row.claim_token = None
     row.lease_until = None

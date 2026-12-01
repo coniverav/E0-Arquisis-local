@@ -16,6 +16,7 @@ from app.database import engine
 from app.models import Cycle, OutboundMessage
 from app.services.outbox_claims import claim_batch, finish_claim
 from app.services.outbox_store import enqueue_broker, enqueue_saga_start
+from app.services.saga_tokens import get_or_create_saga_execution
 
 T0 = datetime(2026, 11, 21, 12, tzinfo=timezone.utc)
 ARN = "arn:aws:states:us-east-2:123456789012:stateMachine:energyshark-seller"
@@ -253,6 +254,14 @@ def test_expired_row_is_not_claimed():
 def test_start_saga_claim_only_finishes_as_started():
     bid_idpk = str(uuid4())
     with Session(engine) as session:
+        get_or_create_saga_execution(
+            session,
+            idpk=bid_idpk,
+            role="BUYER",
+            cycle_id="cycle-3",
+            timeout_at=T0 + timedelta(minutes=5),
+            now=T0,
+        )
         row = enqueue_saga_start(
             session, idpk=bid_idpk, role="BUYER", state_machine_arn=ARN,
             execution_input={"role": "BUYER", "idpk": bid_idpk, "cycleId": "cycle-3"}, cycle_id="cycle-3", now=T0,

@@ -11,8 +11,9 @@ from sqlmodel import Session, select
 
 from app.database import engine
 from app.main import app
-from app.models import OutboundMessage
+from app.models import Cycle, OutboundMessage, SagaExecution
 from app.services.outbox_store import enqueue_broker, enqueue_saga_start
+from app.services.saga_tokens import get_or_create_saga_execution
 
 
 NOW = datetime.now(timezone.utc)
@@ -37,16 +38,32 @@ def offer(*, cycle_id="cycle-relay-api"):
 
 
 def seed_two_destinations():
+    moment = datetime.now(timezone.utc)
     broker = offer()
     saga_idpk = str(uuid4())
     saga_input = {"idpk": saga_idpk, "role": "SELLER", "cycleId": "cycle-relay-api"}
     with Session(engine) as session:
+        if session.get(Cycle, "cycle-relay-api") is None:
+            session.add(Cycle(
+                cycle_id="cycle-relay-api",
+                created_at=moment,
+                market_closes_at=moment + timedelta(minutes=5),
+            ))
+            session.flush()
+        get_or_create_saga_execution(
+            session,
+            idpk=saga_idpk,
+            role="SELLER",
+            cycle_id="cycle-relay-api",
+            timeout_at=moment + timedelta(minutes=6),
+            now=moment,
+        )
         broker_row = enqueue_broker(
             session,
             envelope=broker,
             exchange_name="market",
             routing_key="market.offer.KLD",
-            now=NOW,
+            now=moment,
         )
         saga_row = enqueue_saga_start(
             session,
@@ -55,7 +72,7 @@ def seed_two_destinations():
             state_machine_arn=MACHINE,
             execution_input=saga_input,
             cycle_id="cycle-relay-api",
-            now=NOW,
+            now=moment,
         )
         result = broker_row.id, saga_row.id, broker, saga_input
         session.commit()
@@ -91,6 +108,7 @@ def test_destinations_are_claimed_separately_and_completed_with_fencing():
     saga = saga_items[0]
     assert saga["id"] == saga_id
     assert saga["executionName"] == saga["idpk"]
+    assert saga["sagaDeadlineAt"] is not None
     assert saga["executionInput"] == (
         '{"cycleId":"cycle-relay-api","idpk":"'
         + saga["idpk"]
@@ -131,6 +149,11 @@ def test_destinations_are_claimed_separately_and_completed_with_fencing():
             + saga_row.idpk
             + '","role":"SELLER"}'
         )
+        saga_execution = session.exec(
+            select(SagaExecution).where(SagaExecution.idpk == saga_row.idpk)
+        ).one()
+        assert saga_execution.execution_arn == execution_arn
+        assert saga_execution.status == "RUNNING"
 
 
 def test_failed_relay_reclaims_same_broker_identity_after_backoff():

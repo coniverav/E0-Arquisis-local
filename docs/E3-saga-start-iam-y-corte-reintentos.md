@@ -1,160 +1,95 @@
-# Sagas que no inician: permiso de alias y corte de reintentos
+# Recuperación segura de inicios de saga
 
-Diagnóstico y corrección del incidente del 2026-11-30: `StartExecution`
-devolvía `AccessDenied`, las sagas no arrancaban y las intenciones se
-reintentaban sin fin (una fila llegó a 4788 intentos).
+## Incidente y causa
 
-## Síntoma
+El Connector recibió `AccessDeniedException` al iniciar las máquinas Seller y
+Buyer mediante sus alias `:live`. AWS evalúa `StartExecution` sobre el ARN base
+de la máquina aunque la solicitud use un ARN calificado. Autorizar solamente
+el ARN del alias no era suficiente.
 
-- `connector` registra `Relay saga falló ... error=AccessDeniedException`.
-- CloudTrail: `states:StartExecution` denegado sobre
-  `arn:aws:states:us-east-2:521294961974:stateMachine:EnergySharkProd-Sagas-Seller`.
-- `outbound_messages` conserva filas `dispatch_required=true` con
-  `attempt_count` creciendo 30 s por vuelta, incluso con el ciclo cerrado.
+Además, ocho intenciones productivas quedaron en `PENDING_START`/`FAILED`, sin
+`execution_arn`, después de que sus ciclos terminaran. Reintentar esas filas al
+corregir IAM podía iniciar operaciones comerciales fuera de plazo. El número
+de intentos no demuestra si AWS creó una ejecución ni si Wallet recibió una
+operación, por lo que no es una condición segura de terminalización.
 
-## Causa 1: el permiso solo cubría el alias
+## Autorización de `StartExecution`
 
-Estado observado en la cuenta:
-
-- La EC2 `arquisis-g10` usa el perfil
-  `EnergySharkProd-Sagas-ConnectorSagaInstanceProfile-*`, cuyo rol es
-  `EnergySharkProd-Sagas-ConnectorSagaRole*`. No es un problema de perfil
-  faltante: el rol correcto ya estaba adjunto.
-- `.env` y las filas del outbox usan el ARN del alias
-  (`...:stateMachine:EnergySharkProd-Sagas-Seller:live`), y el connector envía
-  ese valor tal cual.
-- La política permitía únicamente los dos alias:
-
-  ```
-  arn:...:stateMachine:EnergySharkProd-Sagas-Seller:live
-  arn:...:stateMachine:EnergySharkProd-Sagas-Buyer:live
-  ```
-
-- `iam simulate-principal-policy` confirmaba `allowed` para el alias y
-  `implicitDeny` para el ARN base. Aun así, la llamada fallaba nombrando el
-  **ARN base**.
-
-Conclusión: al iniciar con un ARN de alias, Step Functions autoriza la acción
-contra el ARN base de la máquina. Acotar la política a los alias deja la
-llamada en `AccessDenied` aunque el cliente envíe el alias.
-
-## Causa 2: reintento sin corte
-
-`claim_batch` (`master/app/services/outbox_claims.py`) reclamaba filas
-`PENDING/FAILED/CLAIMED` sin tope de intentos. Con el backoff del relay
-(`min(30, 2**min(attempt,4))`) un fallo permanente se reintentaba para siempre:
-una fila acumuló 4788 intentos en dos días.
-
-El corte por `closesAt` **no** aplica a `SAGA_START`: la intención debe
-sobrevivir al cierre para que la saga recupere y compense el `HOLD`. Lo fija
-`test_awaiting_closes_at_does_not_expire_start_intent` y el comentario de
-`seller_saga_start.py`. Por eso el corte es por número de intentos.
-
-## Cambios
-
-1. `ConnectorSagaRole` permite `states:StartExecution` sobre el ARN base y sus
-   versiones/alias (`...-Seller`, `...-Seller:*`, `...-Buyer`, `...-Buyer:*`).
-2. `claim_batch` acepta `max_attempts` (por defecto 20) y descarta filas que lo
-   alcanzaron. Con el backoff actual son ~8 minutos de fallo continuo; un relay
-   detenido no consume intentos.
-3. `expire_unstartable_saga_starts` cierra las intenciones que agotaron los
-   intentos: `dispatch_required=false`, `status=FAILED`,
-   `last_error=SAGA_START_ATTEMPTS_EXHAUSTED`, y la `SagaExecution` pasa a
-   `TIMED_OUT`. Se ejecuta en `POST /internal/outbox-relay/claims` antes de
-   reclamar y respeta cualquier lease vigente.
-4. El cierre no libera `HOLD` ni escribe Wallet: la compensación sigue siendo
-   del barrido de expiración y de la saga. La deuda queda visible en
-   `saga_recovery_health.unresolvedTimedOutOrFailedSwaps`.
-
-## Aplicado en producción (2026-11-30)
-
-`aws iam put-role-policy` sobre
-`EnergySharkProd-Sagas-ConnectorSagaRole*` con:
+`ConnectorSagaRole` autoriza exclusivamente los ARN base administrados por el
+stack Seller y Buyer, con esta condición:
 
 ```json
-{"Action": "states:StartExecution",
- "Resource": [
-   "arn:aws:states:us-east-2:521294961974:stateMachine:EnergySharkProd-Sagas-Seller",
-   "arn:aws:states:us-east-2:521294961974:stateMachine:EnergySharkProd-Sagas-Seller:*",
-   "arn:aws:states:us-east-2:521294961974:stateMachine:EnergySharkProd-Sagas-Buyer",
-   "arn:aws:states:us-east-2:521294961974:stateMachine:EnergySharkProd-Sagas-Buyer:*"],
- "Effect": "Allow"}
+{
+  "StringEquals": {
+    "states:StateMachineQualifier": "live"
+  }
+}
 ```
 
-Resultado inmediato:
+El Connector conserva los ARN `:live` en su configuración y en cada intención.
+La condición rechaza la máquina no calificada, versiones y otros alias. Los
+permisos no se duplican en `ExistingInfrastructureStack`.
 
-- 0 `AccessDenied` en el connector después de las 23:47 UTC.
-- Las 47 intenciones pendientes pasaron a `STARTED`.
-- 47 ejecuciones creadas en Step Functions.
+Referencia: [AWS Step Functions: IAM para versiones y aliases](https://docs.aws.amazon.com/step-functions/latest/dg/auth-version-alias.html).
 
-Esa política es la misma que genera ahora `sagas.py`; el despliegue del stack
-no la revierte.
+## Reconciliación de intenciones vencidas
 
-## Efecto sobre el backlog
+La vigencia se calcula con el plazo más estricto disponible entre:
 
-Las 47 ejecuciones del backlog terminaron en `FAILED` con
-`Seller.ReconciliationRequired` ("Wallet no entregó evidencia suficiente para
-liquidar o liberar"). Es esperado: son swaps de ciclos ya cerrados, sin
-evidencia en Wallet. La saga arranca; la resolución económica es del carril de
-sagas y de conciliación.
+- `SagaExecution.timeout_at`;
+- `OutboundMessage.expires_at`, cuando existe;
+- `Cycle.market_closes_at + 60 segundos`;
+- `SwapRecord.expires_at`, cuando corresponde.
 
-Dos deudas quedaron visibles:
+Así se cubren filas históricas cuyo `expires_at` del outbox es `NULL`. Antes del
+plazo, el relay mantiene el comportamiento idempotente normal: inicia con
+`name=idpk` o recupera `ExecutionAlreadyExists` verificando máquina, nombre e
+input. Después del plazo nunca llama `StartExecution`; calcula el ARN
+determinista y usa `DescribeExecution`.
 
-- `saga_executions` sigue en `PENDING_START` para esas 47 filas aunque Step
-  Functions las dio por `FAILED`. Falta sincronizar el estado local en el camino
-  de reconciliación.
-- Quedan 53 `OfferReservation` en `HOLD` sobre ciclos cerrados, 47 de ellas
-  ligadas a esas ejecuciones.
+- Si AWS devuelve una ejecución, su ARN y estado se recuperan en PostgreSQL.
+- Un timeout, `AccessDenied` u otra respuesta ambigua conserva la intención y
+  cualquier `HOLD` para reintentar con el mismo `idpk`.
+- `ExecutionDoesNotExist` se registra como evidencia y se comprueba nuevamente
+  después de un backoff durable. Una sola observación no libera nada.
+- Dos ausencias consecutivas permiten cerrar solamente si el estado local
+  prueba que ninguna llamada Wallet comenzó.
 
-## Despliegue del corte
+La resolución segura exige una saga `PENDING_START`, ningún task token ni ARN,
+un `SwapRecord(SUBMITTED)` y contadores/metadatos Wallet sin intentos. Seller
+debe conservar `MarketBid(RESERVED)` y `OfferReservation(HOLD)` coherentes;
+Buyer debe conservar su bid `ACCEPTED` y no tener reserva Seller. La transición
+atómica deja saga `TIMED_OUT`, swap y bid `EXPIRED`, y libera el `HOLD` Seller
+mediante el mecanismo de dominio existente. No modifica `remaining` ni crea
+asientos de ledger.
 
-```bash
-cd /opt/energyshark
-docker compose -f docker-compose.prod.yml pull master master2 migrate cycle-scheduler connector
-docker compose -f docker-compose.prod.yml stop connector cycle-scheduler master master2
-docker compose -f docker-compose.prod.yml run --rm --no-deps migrate alembic current
-docker compose -f docker-compose.prod.yml up -d --no-deps master master2 cycle-scheduler
-docker compose -f docker-compose.prod.yml up -d --no-deps connector
-```
+## Continuidad del outbox
 
-No hay migración nueva: solo cambia código de `master`.
+No existe un límite global por `attempt_count`. Los mensajes `BROKER` siguen
+siendo reclamables después de cualquier cantidad de intentos y conservan su
+envelope, ordenamiento, lease y publisher confirm. `SAGA_START` tampoco se
+terminaliza por cantidad de intentos: solo por plazo, evidencia repetida de
+ausencia en AWS y ausencia demostrable de operación Wallet.
 
-## Verificación
+## Orden de actualización productiva
 
-```bash
-aws iam get-role-policy --role-name <ConnectorSagaRole> \
-  --policy-name ConnectorSagaRoleDefaultPolicyDF593B69
+1. Respaldar PostgreSQL y guardar el estado de las ocho intenciones, reservas,
+   swaps y ejecuciones, sin modificarlas manualmente.
+2. Mantener `E3_SAGA_OUTBOX_RELAY_ENABLED=false` y recrear únicamente Connector
+   con el nuevo código. Confirmar que no ocurren llamadas `StartExecution`.
+3. Actualizar Master y Master2 con los endpoints de reconciliación; verificar
+   healthchecks y que E2 continúa operativo.
+4. Preparar y revisar un change set exclusivo de `EnergySharkProd-Sagas` para
+   actualizar la política del rol. No desplegar `ExistingInfrastructure`.
+5. Aplicar el change set y validar que la política contiene los dos ARN base y
+   `states:StateMachineQualifier=live`.
+6. Activar `E3_SAGA_OUTBOX_RELAY_ENABLED=true` y recrear solo Connector.
+7. Observar cada intención vencida: debe ejecutar `DescribeExecution`, nunca
+   `StartExecution`. Las ausencias seguras requieren dos observaciones; las
+   respuestas ambiguas deben conservar el `HOLD` y quedar visibles para
+   intervención.
+8. Verificar outbox, `saga_executions`, swaps, bids, reservas, ledger y logs.
 
-aws cloudtrail lookup-events \
-  --lookup-attributes AttributeKey=EventName,AttributeValue=StartExecution \
-  --start-time 2026-12-01 --query "Events[].CloudTrailEvent" | grep -c AccessDenied
-```
-
-```sql
-SELECT status, count(*) FROM outbound_messages
-WHERE delivery_kind = 'STEP_FUNCTIONS' GROUP BY status;
-
-SELECT count(*) FROM saga_executions s
-JOIN cycles c ON c.cycle_id = s.cycle_id
-WHERE s.status IN ('PENDING_START','RUNNING','WAITING')
-  AND c.market_closes_at <= now() - interval '60 seconds';
-```
-
-La segunda consulta es la que mide `tools/e3_080_saga_timing.py`. Mientras las
-47 filas del backlog sigan en `PENDING_START`, la medición las cuenta como
-abiertas: es deuda real, no un falso positivo del instrumento.
-
-## Rollback
-
-Restaurar la política anterior con los dos alias únicamente. El corte de
-reintentos es independiente: revertir solo `master` devuelve el comportamiento
-anterior. No se modifican buckets, secretos ni datos.
-
-## Pendiente fuera de este cambio
-
-- El host perdió `AmazonSSMManagedInstanceCore` al reemplazar el instance
-  profile por el de sagas: `ssm describe-instance-information` devuelve vacío.
-  Sin Session Manager, el acceso es solo por SSH con la llave `arquisisg10`.
-  Si se recupera SSM, conviene un rol compuesto que conserve SSM, CloudWatch y
-  `states:*`.
-- Las 47 ejecuciones y los 53 `HOLD` necesitan conciliación explícita.
+Los IDs productivos no se codifican en la aplicación. Un rollback vuelve a
+desactivar el relay antes de restaurar imágenes; no revierte compensaciones ya
+confirmadas ni modifica datos manualmente.

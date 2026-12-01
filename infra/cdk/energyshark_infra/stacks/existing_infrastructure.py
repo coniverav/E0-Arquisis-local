@@ -13,7 +13,6 @@ Ningun recurso se importa: el stack crea todo desde cero.
 import json
 
 from aws_cdk import (
-    ArnFormat,
     CfnOutput,
     Duration,
     Fn,
@@ -185,48 +184,6 @@ class ExistingInfrastructureStack(Stack):
                     "ec2:DescribeTags",
                     "ec2:DescribeVolumes",
                 ],
-                resources=["*"],
-            )
-        )
-
-        # El host también ejecuta el connector. Un host EC2 tiene un solo
-        # instance profile, así que los permisos de saga viven en este rol: el
-        # perfil aparte del stack Sagas nunca se puede adjuntar a la instancia.
-        # El comodín cubre el ARN base y el del alias versionado, que comparten
-        # el prefijo `stateMachine:<stack>-Sagas-`.
-        saga_machines = self.format_arn(
-            service="states",
-            resource="stateMachine",
-            resource_name=f"{self.settings.stack_prefix}-Sagas-*",
-            arn_format=ArnFormat.COLON_RESOURCE_NAME,
-        )
-        role.add_to_policy(
-            iam.PolicyStatement(
-                sid="StartSagaExecutions",
-                actions=["states:StartExecution"],
-                resources=[saga_machines],
-            )
-        )
-        role.add_to_policy(
-            iam.PolicyStatement(
-                sid="DescribeSagaExecutions",
-                actions=["states:DescribeExecution"],
-                resources=[
-                    self.format_arn(
-                        service="states",
-                        resource="execution",
-                        resource_name=f"{self.settings.stack_prefix}-Sagas-*",
-                        arn_format=ArnFormat.COLON_RESOURCE_NAME,
-                    )
-                ],
-            )
-        )
-        # SendTaskSuccess se autoriza mediante task token; AWS no ofrece un ARN
-        # de ejecución o máquina utilizable para delimitar esta API.
-        role.add_to_policy(
-            iam.PolicyStatement(
-                sid="CompleteSagaTaskTokens",
-                actions=["states:SendTaskSuccess"],
                 resources=["*"],
             )
         )

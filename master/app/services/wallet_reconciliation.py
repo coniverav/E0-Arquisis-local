@@ -38,6 +38,7 @@ from app.models import (
     WalletStatementEntry,
 )
 from app.services.wallet_client import WalletClient, WalletError, WalletStatementPage
+from app.services.wallet_observability import record_wallet_reconciliation
 
 logger = logging.getLogger(__name__)
 
@@ -534,6 +535,13 @@ async def reconcile_wallet(
     session.add(report)
     session.commit()
     session.refresh(report)
+
+    # Sólo se observa evidencia confirmada. La telemetría nunca cambia la
+    # clasificación ni la autoridad económica de Wallet.
+    try:
+        record_wallet_reconciliation(report)
+    except Exception:
+        logger.debug("No fue posible observar la conciliación", exc_info=True)
 
     if status == "DIVERGENT":
         logger.error(

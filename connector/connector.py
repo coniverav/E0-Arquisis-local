@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import os
 from pathlib import Path
@@ -523,7 +524,8 @@ async def consume_forever() -> None:
                 record_consumer_connection("city", "connected")
                 logger.info("Conectado. Esperando eventos en %s", RABBITMQ_QUEUE)
 
-                async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
+                async with active_consumer_heartbeat("city"), \
+                        httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
                     async with queue.iterator() as iterator:
                         async for message in iterator:
                             message = ObservedIncomingMessage(message, "city")
@@ -738,11 +740,27 @@ async def process_market_message(message, client: httpx.AsyncClient) -> None:
     await asyncio.sleep(HTTP_RETRY_SECONDS)
 
 
-async def market_consumer_heartbeat(interval_seconds: float = 60.0) -> None:
-    """Se ejecuta solo mientras la conexión del consumidor market está activa."""
+async def consumer_heartbeat(consumer: str, interval_seconds: float = 60.0) -> None:
+    """Se ejecuta solo mientras la conexión de ese consumidor está activa."""
     while True:
-        record_consumer_heartbeat("market")
+        record_consumer_heartbeat(consumer)
         await asyncio.sleep(interval_seconds)
+
+
+@asynccontextmanager
+async def active_consumer_heartbeat(consumer: str):
+    """Mantiene y limpia el latido junto con la conexión AMQP activa."""
+    task = asyncio.create_task(consumer_heartbeat(consumer))
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+# Nombre conservado por compatibilidad con pruebas/imports anteriores.
+async def market_consumer_heartbeat(interval_seconds: float = 60.0) -> None:
+    await consumer_heartbeat("market", interval_seconds)
 
 
 async def consume_market_forever() -> None:
@@ -768,7 +786,7 @@ async def consume_market_forever() -> None:
                 record_consumer_connection("market", "connected")
                 logger.info("Conectado. Esperando feed en %s", RABBITMQ_MARKET_QUEUE)
 
-                heartbeat_task = asyncio.create_task(market_consumer_heartbeat())
+                heartbeat_task = asyncio.create_task(consumer_heartbeat("market"))
                 try:
                     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT_SECONDS) as client:
                         # La cola expira mensajes tras un ciclo y descarta los

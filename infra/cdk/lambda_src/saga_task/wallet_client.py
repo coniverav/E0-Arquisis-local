@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 import socket
@@ -20,6 +21,26 @@ from errors import (
     WalletRetryable,
     WalletUnauthorized,
 )
+
+logger = logging.getLogger(__name__)
+
+_CORRELATION_FIELDS = (
+    "cycleId", "swapId", "idpk", "correlationIdpk",
+    "sagaExecutionId", "executionArn",
+)
+
+
+def _wallet_endpoint(path: str) -> str:
+    """Etiqueta acotada: nunca incluye IDs, query strings ni el dominio."""
+    if path == "/swaps":
+        return "swaps_propose"
+    if path.endswith("/accept"):
+        return "swaps_accept"
+    if path.endswith("/cancel"):
+        return "swaps_cancel"
+    if path.startswith("/swaps/"):
+        return "swaps_get"
+    return "other"
 
 
 @dataclass(frozen=True)
@@ -156,6 +177,7 @@ class WalletClient:
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         uniform: Callable[[float, float], float] = random.uniform,
+        correlation: Mapping[str, Any] | None = None,
     ) -> None:
         self.config = config
         self.quota = quota
@@ -163,6 +185,34 @@ class WalletClient:
         self.sleep = sleep
         self.monotonic = monotonic
         self.uniform = uniform
+        self.correlation = {
+            field: correlation[field]
+            for field in _CORRELATION_FIELDS
+            if correlation is not None and correlation.get(field) is not None
+        }
+
+    def _observe(
+        self, *, method: str, path: str, started: float, outcome: str,
+        attempt: int, status_code: int | None = None,
+    ) -> None:
+        """Emite JSON seguro a CloudWatch sin interferir con Wallet."""
+        try:
+            event: dict[str, Any] = {
+                "event": "wallet_http",
+                "source": "lambda",
+                "method": method,
+                "endpoint": _wallet_endpoint(path),
+                "latencyMs": round(max(0.0, self.monotonic() - started) * 1000, 2),
+                "outcome": outcome,
+                "attempt": attempt,
+                **self.correlation,
+            }
+            if status_code is not None:
+                event["statusCode"] = status_code
+            logger.info(json.dumps(event, sort_keys=True, separators=(",", ":")))
+        except Exception:
+            # La observabilidad nunca altera reintentos, deadlines ni negocio.
+            logger.debug("No fue posible emitir telemetría Wallet", exc_info=True)
 
     def propose(
         self,
@@ -257,6 +307,7 @@ class WalletClient:
                 self._wait_or_raise(quota_wait, deadline, "cuota compartida")
                 self._remaining(deadline)
             remaining = self._remaining(deadline)
+            request_started = self.monotonic()
             try:
                 response = self.transport.request(
                     method,
@@ -270,11 +321,26 @@ class WalletClient:
                 )
             except (TimeoutError, socket.timeout, URLError, OSError,
                     IncompleteRead, WalletRetryable) as exc:
+                outcome = (
+                    "timeout"
+                    if isinstance(exc, (TimeoutError, socket.timeout))
+                    else "transport_error"
+                )
+                self._observe(
+                    method=method, path=path, started=request_started,
+                    outcome=outcome, attempt=attempt,
+                )
                 last_error = WalletRetryable("Fallo transitorio al invocar Wallet")
                 if attempt == self.config.max_attempts:
                     raise last_error from exc
                 self._wait_or_raise(self._backoff(attempt), deadline, "backoff")
                 continue
+
+            self._observe(
+                method=method, path=path, started=request_started,
+                outcome=f"http_{response.status_code}", attempt=attempt,
+                status_code=response.status_code,
+            )
 
             if response.status_code in {200, 202}:
                 return WalletResult(

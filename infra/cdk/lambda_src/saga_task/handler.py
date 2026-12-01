@@ -34,7 +34,10 @@ _secret_cache: dict[str, dict[str, Any]] = {}
 def _correlation(event: Mapping[str, Any]) -> dict[str, Any]:
     return {
         key: event[key]
-        for key in ("cycleId", "swapId", "idpk", "correlationIdpk", "sagaExecutionId")
+        for key in (
+            "cycleId", "swapId", "idpk", "correlationIdpk",
+            "sagaExecutionId", "executionArn",
+        )
         if event.get(key) is not None
     }
 
@@ -84,9 +87,14 @@ def _build_store() -> PostgresStore:
     )
 
 
-def _build_wallet(store: PostgresStore) -> WalletClient:
+def _build_wallet(
+    store: PostgresStore, event: Mapping[str, Any] | None = None,
+) -> WalletClient:
     secret = _secret(_required_env("WALLET_SECRET_ARN"))
-    return WalletClient(WalletConfig.from_secret(secret), store)
+    return WalletClient(
+        WalletConfig.from_secret(secret), store,
+        correlation=_correlation(event or {}),
+    )
 
 
 def _register_callback(event: Mapping[str, Any], store: PostgresStore) -> dict[str, Any]:
@@ -368,14 +376,14 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         )
     if task in {"seller-proposal", "buyer-acceptance"}:
         return _callback_wallet_task(
-            task, event, context, store, _build_wallet(store)
+            task, event, context, store, _build_wallet(store, event)
         )
     if task in {"reconcile-seller-swap", "reconcile-buyer-swap"}:
         # Sólo consultar Wallet para el swap conocido de la saga. No enviar
         # al historial de Step Functions cuerpos Wallet que contienen secretos.
         role = "SELLER" if task == "reconcile-seller-swap" else "BUYER"
         return reconcile_swap(
-            store, _build_wallet(store),
+            store, _build_wallet(store, event),
             saga_execution_id=event.get("sagaExecutionId"), role=role,
             swap_id=event.get("swapId"),
             idempotency_key=(event.get("idempotencyKey") if role == "SELLER" else None),
@@ -383,7 +391,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         )
     if task == "cancel-seller-swap":
         return cancel_seller_and_recheck(
-            store, _build_wallet(store),
+            store, _build_wallet(store, event),
             saga_execution_id=event.get("sagaExecutionId"),
             swap_id=event.get("swapId"),
             idempotency_key=event.get("idempotencyKey"),

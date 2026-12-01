@@ -8,6 +8,8 @@ import logging
 import os
 import re
 import time
+from decimal import Decimal
+from typing import Any
 
 import httpx
 
@@ -68,7 +70,7 @@ def record_wallet_request(*, method: str, endpoint: str, elapsed_ms: float,
                           outcome: str, status_code: int | None = None,
                           retry_after: str | None = None,
                           idempotency_key: str | None = None) -> None:
-    attrs = {"method": method, "endpoint": endpoint, "outcome": outcome,
+    attrs = {"source": "ec2", "method": method, "endpoint": endpoint, "outcome": outcome,
              "latencyMs": round(elapsed_ms, 2)}
     if status_code is not None:
         attrs["statusCode"] = status_code
@@ -84,6 +86,36 @@ def record_wallet_request(*, method: str, endpoint: str, elapsed_ms: float,
             nr_agent.record_custom_event("EnergySharkWalletHttp", attrs, application=nr_agent.application())
         except Exception:
             logger.debug("No fue posible enviar evento wallet a New Relic")
+
+
+def record_wallet_reconciliation(report: Any) -> None:
+    """Publica solo el resultado contable seguro ya confirmado en PostgreSQL."""
+    def number(value: Decimal | None) -> float:
+        return float(value) if value is not None else 0.0
+
+    attrs = {
+        "status": report.status,
+        "isDivergent": report.status == "DIVERGENT",
+        "crUnexplained": number(report.cr_unexplained),
+        "kwhUnexplained": number(report.kwh_unexplained),
+        "evidenceSufficient": report.status != "NO_LOCAL_BASELINE",
+    }
+    if report.cycle_id:
+        attrs["cycleId"] = report.cycle_id
+    logger.info(
+        "wallet_reconciliation cycleId=%s status=%s crUnexplained=%s "
+        "kwhUnexplained=%s evidenceSufficient=%s",
+        report.cycle_id, report.status, attrs["crUnexplained"],
+        attrs["kwhUnexplained"], attrs["evidenceSufficient"],
+    )
+    if nr_agent is not None:
+        try:
+            nr_agent.record_custom_event(
+                "EnergySharkLedgerReconciliation", attrs,
+                application=nr_agent.application(),
+            )
+        except Exception:
+            logger.debug("No fue posible enviar conciliación a New Relic")
 
 
 class ObservedWalletAsyncClient(httpx.AsyncClient):

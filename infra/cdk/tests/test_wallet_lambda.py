@@ -3,6 +3,7 @@ import importlib
 import sys
 import unittest
 from pathlib import Path
+import json
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "lambda_src" / "saga_task"
@@ -88,6 +89,33 @@ class WalletClientTest(unittest.TestCase):
         headers = transport.requests[0][2]
         self.assertEqual(headers["X-Api-Key"], "secret-key")
         self.assertEqual(headers["Idempotency-Key"], "stable-operation")
+
+    def test_cloudwatch_log_has_safe_latency_and_correlation(self):
+        quota = FakeQuota()
+        transport = FakeTransport([response(200, {"status": "proposed"})])
+        clock = Clock()
+        client = wallet_module.WalletClient(
+            wallet_module.WalletConfig(
+                "https://wallet.example/v1", "TOP-SECRET", 5, 1,
+            ),
+            quota, transport=transport, sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            correlation={
+                "cycleId": "cycle-1", "swapId": "private-swap",
+                "idpk": "operation-1", "unknown": "must-not-appear",
+            },
+        )
+        with self.assertLogs("wallet_client", level="INFO") as captured:
+            client.get_swap(swap_id="private-swap", deadline_seconds=20)
+        event = json.loads(captured.output[-1].split(":", 2)[-1])
+        self.assertEqual(event["event"], "wallet_http")
+        self.assertEqual(event["endpoint"], "swaps_get")
+        self.assertEqual(event["outcome"], "http_200")
+        self.assertEqual(event["cycleId"], "cycle-1")
+        self.assertEqual(event["idpk"], "operation-1")
+        self.assertNotIn("unknown", event)
+        self.assertNotIn("TOP-SECRET", captured.output[-1])
+        self.assertNotIn("private-swap", event["endpoint"])
 
     def test_429_respects_retry_after_and_reuses_same_key(self):
         client, quota, transport, clock = self.client([

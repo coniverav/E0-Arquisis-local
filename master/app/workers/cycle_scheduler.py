@@ -39,6 +39,7 @@ from ..services.swap_timeouts import expire_stale_swaps
 from ..services.autonomous_buy import run_autonomous_buy_tick
 from ..services.wallet_reconciliation import reconcile_wallet_tick
 from ..services.wallet_observability import register_wallet_worker_application
+from ..services.operational_observability import record_scheduler_health_tick
 
 
 logging.basicConfig(level=logging.INFO)
@@ -235,6 +236,7 @@ def run() -> None:
                     logger.info("Compra autónoma: %s", buy_stats)
 
                 asyncio.run(reconcile_wallet_tick())
+                record_scheduler_health_tick()
             except Exception:
                 logger.exception(
                     "Error procesando aceptaciones/conciliación wallet"

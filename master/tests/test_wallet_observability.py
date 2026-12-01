@@ -97,6 +97,32 @@ def test_wallet_event_is_associated_with_newrelic_application():
     assert agent.record_custom_event.call_args.kwargs["application"] is agent.application.return_value
 
 
+def test_reconciliation_event_distinguishes_divergence_without_payload():
+    from app.services import wallet_observability as obs
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    agent = MagicMock()
+    report = SimpleNamespace(
+        cycle_id="cycle-1", status="DIVERGENT",
+        cr_unexplained=Decimal("12.50"),
+        kwh_unexplained=Decimal("0.25"),
+        explanation={"secret": "MUST_NOT_LEAK"},
+    )
+    with patch.object(obs, "nr_agent", agent):
+        obs.record_wallet_reconciliation(report)
+    args, kwargs = agent.record_custom_event.call_args
+    assert args[0] == "EnergySharkLedgerReconciliation"
+    assert args[1] == {
+        "status": "DIVERGENT", "isDivergent": True,
+        "crUnexplained": 12.5, "kwhUnexplained": 0.25,
+        "evidenceSufficient": True, "cycleId": "cycle-1",
+    }
+    assert "MUST_NOT_LEAK" not in str(args)
+    assert kwargs["application"] is agent.application.return_value
+
+
 def test_scheduler_registers_newrelic_application(monkeypatch):
     from app.services import wallet_observability as obs
     from unittest.mock import MagicMock

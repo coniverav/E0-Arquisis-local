@@ -11,6 +11,7 @@ from app.database import engine, run_migrations
 from app.models import (Cycle, MarketBid, OfferReservation, SagaExecution,
                         SwapRecord)
 from app.services.saga_recovery_health import recovery_health
+from app.services.operational_observability import collect_and_emit
 from app.services.swap_timeouts import expire_stale_swaps
 from app.services import swap_timeouts
 from tests.test_e3041_seller_bid_accepted_db import seller_case
@@ -65,6 +66,38 @@ def test_metrics_do_not_report_future_open_cycle(seller_case):
         observed = recovery_health(session, now=now, sample_size=100)
         assert bid_idpk not in observed["examples"]["overdueExecutionIdpks"]
         assert bid_idpk not in observed["examples"]["heldBidIdpks"]
+
+
+def test_operational_events_cover_roles_and_emit_zero_for_empty_outbox_kind(
+        seller_case, monkeypatch):
+    now, cycle_id, _, _, _ = seller_case
+    with Session(engine) as session:
+        cycle = session.get(Cycle, cycle_id)
+        cycle.market_closes_at = now - timedelta(seconds=80)
+        session.add(cycle)
+        session.commit()
+    emitted = []
+    monkeypatch.setattr(
+        "app.services.operational_observability._emit",
+        lambda event_type, attrs: emitted.append((event_type, attrs)),
+    )
+    with Session(engine) as session:
+        result = collect_and_emit(session, now=now)
+    saga_events = [attrs for event, attrs in emitted
+                   if event == "EnergySharkSagaHealth"]
+    outbox_events = [attrs for event, attrs in emitted
+                     if event == "EnergySharkOutboxHealth"]
+    assert {row["role"] for row in saga_events} == {"SELLER", "BUYER"}
+    assert next(row for row in saga_events if row["role"] == "SELLER")[
+        "overdueExecutionsAfter60s"] >= 1
+    assert next(row for row in saga_events if row["role"] == "BUYER")[
+        "overdueExecutionsAfter60s"] == 0
+    assert {row["deliveryKind"] for row in outbox_events} == {
+        "BROKER", "STEP_FUNCTIONS",
+    }
+    assert all(row["pendingCount"] >= 0 and row["oldestAgeSeconds"] >= 0
+               for row in outbox_events)
+    assert result["overdueByRole"]["SELLER"] >= 1
 
 
 def test_post_cancel_get_is_authoritative_and_releases_only_after_confirm(seller_case, monkeypatch):

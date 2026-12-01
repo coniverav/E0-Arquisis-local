@@ -58,6 +58,34 @@ El relay tendrá métricas de filas pendientes, edad de la más antigua, publica
 
 El diseño conserva los identificadores originales. Una reentrega podrá volver a alcanzar RabbitMQ o Step Functions, pero los consumidores y el nombre de ejecución deduplicarán la operación. No se prometen orden global entre mensajes independientes; para mensajes de una misma entidad el relay deberá respetar una secuencia persistida o bloquear el despacho concurrente de esa clave.
 
+### Alcance y confirmaciones del relay
+
+- **RabbitMQ.** El alcance de negocio incluye `negotiation-report`, `offer`, `offer-updated`, `offer-withdrawn`, `bid`, `bid-accepted` y `bid-rejected` originados localmente. El relay trabaja sobre `outbound_messages` y conserva el envelope persistido. Reclama con `SKIP LOCKED`, registra el lease y publica fuera de esa transacción con `publisher_confirms=True` y `mandatory=True`. Solo un `Basic.Ack` permite enviar el resultado `PUBLISHED`, y PostgreSQL solo acepta el resultado de un claim vigente. El confirm acredita aceptación por el broker. La aceptación de un `negotiation-report` por la Central se verifica por el protocolo. [Relay RabbitMQ](../../connector/outbox_relay.py) · [Claims y confirmación](../../master/app/services/outbox_claims.py).
+- **Ventana del reporte.** La fila conserva su `expires_at`, derivado de `validUntil`. El relay exige una ventana abierta y acota el envío por la vigencia de la fila y del lease. Una recuperación posterior al vencimiento no autoriza publicar el reporte vencido. Las revisiones de una oferta o de un reporte se reclaman en orden para el ciclo. [Implementación y cutover E3-050](../design/E3-025-026-outbox-implementacion.md#reportes-de-cierre-e3-050).
+- **Step Functions.** `SAGA_START` usa como nombre el `idpk` iniciador y reutiliza el ARN de máquina y el input JSON persistidos. El relay registra `STARTED` tras confirmar `StartExecution` o recuperar `ExecutionAlreadyExists` con la misma identidad e input. Si vence el plazo, consulta el ARN determinista para reconciliar la intención. `STARTED` confirma el despacho del inicio y el ADR-007 documenta la verificación del resultado de la saga. [Corte de reintentos](../E3-saga-start-iam-y-corte-reintentos.md) · [ADR-007](ADR-007-sagas-orquestadas.md).
+
+### Duplicaciones y límites de la garantía
+
+Si el broker acepta la publicación y el resultado local se pierde, el siguiente claim puede entregar otra copia con el mismo `msgId`, `idpk` y envelope. El lease permite retomar el trabajo y el token impide que un relay anterior confirme después de perder el claim. Los receptores deduplican por la identidad de la operación. `attempt_count` cuenta reclamaciones y un valor mayor que uno por sí solo no indica cuántas copias recibió el destinatario. Las pruebas de Connector simulan un confirm perdido y comprueban que el envío reintenta con el mismo payload. E3-036 comprueba que PostgreSQL reclama la misma fila tras vencer el lease y rechaza la confirmación anterior. [Pruebas de Connector](../../connector/tests/test_e3029_e3030_relays.py) · [Pruebas de fallos E3-036](../../master/tests/test_e3036_outbox_faults.py).
+
+## Evidencia de recuperación · E3-085
+
+La medición empieza al restaurar el relay o el broker y termina cuando el backlog y la edad pendiente vuelven a cero. Para cada destino, la métrica cuenta filas con `dispatch_required=true` en `PENDING`, `CLAIMED` o `FAILED`, y calcula la edad desde el `created_at` más antiguo. Cuando ya no quedan filas pendientes, ambas métricas valen cero. [Instrumentación](../../master/app/services/operational_observability.py) · [Runbook de antigüedad](../observability/E3-runbooks-alertas.md#antigüedad-del-outbox).
+
+### Recuperación en el entorno aislado
+
+E3-079 registró cuatro corridas aisladas con PostgreSQL y RabbitMQ. En cada escenario había una intención pendiente y se observó una entrega por intención, con los identificadores conservados y backlog final en cero. Los máximos fueron 3,3 s al arrancar el relay tras el commit, 17,4 s desde la orden de levantar RabbitMQ (incluye su arranque) y 4,1 s en el escenario de lease vencido. El alcance de esa prueba es el relay RabbitMQ con mensajes `offer`. [Evidencia y reproducción E3-079](../qa/E3-079-caida-post-commit-relay.md).
+
+La repetición local del 1 de diciembre de 2026 confirmó una sola entrega por intención y `pendingCount=0` y `oldestAgeSeconds=0` al final de los tres escenarios. Registró **11,6 s** desde la orden de arrancar el relay después del commit, **73,7 s** desde la orden de levantar RabbitMQ hasta la publicación y **0,6 s** en el escenario de lease vencido desde el inicio del sondeo posterior al arranque del segundo relay. El intervalo que incluye el arranque del broker superó los 60 s.
+
+La corrida adicional midió desde `started TCP listener` en el puerto AMQP 5672 hasta `published_at` en PostgreSQL. RabbitMQ restableció el listener a las **19:50:33,739** y la fila pasó a `PUBLISHED` a las **19:50:41,305** (hora de Santiago), con un intervalo de **7,57 s desde la restauración**. Se verificó el envelope original completo en RabbitMQ, una entrega y ambas métricas en cero. Desde la orden de arranque fueron **62,40 s**. Las repeticiones usaron el entorno de E3-079 con un ajuste temporal de arranque de la imagen RabbitMQ y consultaron su API de administración desde la red de Compose.
+
+### Telemetría de producción
+
+El 1 de diciembre de 2026, entre las 15:31 y las 19:40 de Santiago, el scheduler productivo emitió 239 muestras por destino. Hubo **3 muestras `BROKER` con pendientes** (una fila en cada una, antigüedad máxima de 7,48 s) y **41 muestras `STEP_FUNCTIONS` con pendientes**. Ambos destinos terminaron la ventana con `pendingCount=0` y `oldestAgeSeconds=0`. En la misma ventana revisada, 15 filas `negotiation-report` quedaron `PUBLISHED` antes de su `expires_at`, entre 0,30 y 8,78 s desde la creación de cada fila. La edad de una fila y su tiempo de publicación son mediciones distintas del tiempo transcurrido desde restaurar el servicio.
+
+**Estado de E3-082.** En producción, el muestreo del scheduler es de alrededor de un minuto y los logs revisados carecen de un instante de restablecimiento correlacionado con el backlog. El intervalo de recuperación productivo, incluidas las intenciones `SAGA_START`, sigue sin verificarse. Una intención vencida también puede salir del backlog, por lo que el resultado se comprueba en cada fila. El conteo de copias físicas y la recuperación por tipo de mensaje quedan fuera de esa muestra.
+
 ## Consecuencias y tradeoffs
 
 Se intercambia inmediatez por recuperación verificable. Habrá una latencia acotada por el intervalo de polling y trabajo adicional sobre PostgreSQL, pero no se pierde una decisión por una caída entre sistemas. La alternativa de notificación puede reevaluarse con métricas reales si el polling resulta insuficiente; CDC no forma parte de esta entrega.

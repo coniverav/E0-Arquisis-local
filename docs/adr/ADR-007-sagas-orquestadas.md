@@ -57,9 +57,40 @@ Los siguientes son objetivos de aceptación para medir durante E3, no resultados
 
 El costo se estimará y alertará usando transiciones reales. Como referencia, la tarifa publicada para un workflow Standard en US East (N. Virginia) es USD 0,000025 por transición, después de 4.000 transiciones mensuales gratuitas. Una proyección de **4.320 swaps/mes** (dos por cada uno de 72 ciclos diarios), con **10 transiciones** en la ruta normal, da 43.200 transiciones/mes; descontado el nivel gratuito, serían aproximadamente USD 0,98/mes para Step Functions con esa tarifa de referencia. No incluye reintentos, Lambda, logs, transferencia ni el precio específico de la región desplegada. Antes de producción se reemplazará la proyección por transiciones y duración reales de CloudWatch/Pricing Calculator y se configurará una alerta de presupuesto para Step Functions y Lambda.
 
+## Resultados productivos de AD7 · E3-084
+
+E3-080 y E3-081 revisaron 2.773 ciclos cerrados el 30 de noviembre de 2026. Las 47 sagas medidas eran Seller en `PENDING_START` fuera de plazo. Había 53 reservas `HOLD` retenidas, 47 ligadas a esas sagas y 6 sin saga local asociada. PostgreSQL registró cero `idpk` repetidos. El informe de esa corrida registró las 47 ejecuciones como `FAILED` en AWS con `Seller.ReconciliationRequired`, después del incidente de permisos de `StartExecution`. Un `FAILED` en AWS deja pendiente la reconciliación económica cuando la saga local sigue abierta y retiene su reserva. [Medición E3-080/E3-081](https://github.com/coniverav/E0-Arquisis-local/blob/011bb03634a192408f51a10fbdea0e4bcddbaee1/docs/E3-078-080-081-mediciones-ad7.md) · [Incidente y reconciliación de inicios vencidos](../E3-saga-start-iam-y-corte-reintentos.md).
+
+La consulta de seguimiento del 1 de diciembre de 2026 a las 19:40 de Santiago revisó 2.833 ciclos cerrados y 89 sagas Seller. Usó `cycles.closed_at` para seleccionar los ciclos y `cycles.market_closes_at` como `closesAt` del protocolo. Todas las sagas de la muestra tenían esa marca de cierre.
+
+| Objetivo | Meta | Resultado del 1 de diciembre |
+| --- | ---: | --- |
+| Sagas locales abiertas después de `closesAt + 60 s` | 0 | **47** `PENDING_START`. Otras **39** quedaron terminales después del plazo. |
+| Reservas `HOLD` sin liberar en ciclos cerrados | 0 | **53**, incluidas 6 sin saga local. |
+| Inicios duplicados por `idpk` | 0 | **0** filas locales duplicadas. La comprobación se limita a la unicidad de las filas en PostgreSQL. |
+
+| Estado local | Casos | Desde `created_at` hasta `terminal_at` | Resultado de la reserva |
+| --- | ---: | --- | --- |
+| `SETTLED` | 3 | 31,76–45,02 s. Los tres terminaron dentro del plazo del ciclo. | 3 `COMMITTED` |
+| `TIMED_OUT` | 39 | 178,19–663,03 s. Los 39 terminaron después del plazo del ciclo. | 39 `RELEASED` |
+| `PENDING_START` | 47 | Sin `terminal_at`. | 47 `HOLD` |
+
+La consulta `DescribeExecution` se cruzó con los ARN registrados en `outbound_messages` para las 50 intenciones `STARTED` de la muestra. Las 3 sagas locales `SETTLED` coinciden con `SUCCEEDED` en AWS y las 47 `PENDING_START` siguen asociadas a `FAILED` con `Seller.ReconciliationRequired`. El cruce confirma que esas 47 quedaron terminales en AWS y seguían abiertas en el registro local.
+
+La operación Seller del ciclo `251761` enlaza el mensaje RabbitMQ, el inicio `STARTED` en outbox, el swap `SETTLED` en Wallet y el asiento `SWAP_SETTLED` del ledger. `DescribeExecution` confirmó **42,706 s** entre el inicio y el fin en AWS. La traza registra reconciliación tras un timeout. Ese tiempo se mide desde el inicio en AWS, mientras que la tabla mide desde la creación de la fila local. La muestra de seguimiento solo contiene Seller. [Traza productiva E3-058/E3-062](../evidence/E3-058-E3-062-saga-productiva.md).
+
+## Tarifa Standard y límites
+
+El catálogo de AWS para Ohio (`us-east-2`, versión `20261125150130`) publica **USD 0,000025 por transición Standard** y **4.000 transiciones gratuitas al mes** compartidas entre máquinas. Las rutas normales de liquidación por callback de Seller y Buyer tienen **9 estados facturables por ejecución** en las definiciones ASL. Con el volumen del supuesto original de 4.320 ejecuciones mensuales, la proyección es de 38.880 transiciones, **USD 0,97 sin franquicia** o **USD 0,87 con la franquicia completa**. Los reintentos y pasos adicionales de conciliación o compensación pueden incrementar el total. Lambda, logs y transferencia se cobran por separado. El rol consultado permitió `DescribeExecution` y devolvió `AccessDenied` para el historial, CloudWatch y Cost Explorer, por lo que quedan sin verificar las transiciones facturadas, el costo real y la configuración del presupuesto. [Catálogo regional de AWS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonStates/current/us-east-2/index.json) · [Precios de Step Functions](https://aws.amazon.com/step-functions/pricing/) · [Definiciones ASL](../../infra/cdk/energyshark_infra/asl/).
+
+- **Plazos del sistema.** CDK fija 1.800 s por máquina en la configuración `prod`. Las dos esperas de callback de Seller y la espera de aceptación de Buyer se configuran en 30 s. El corte de `StartExecution` usa el plazo aplicable más estricto, incluido `closesAt + 60 s`, y las intenciones vencidas pasan a reconciliación. Los timeouts de tareas y de máquina siguen siendo independientes de la meta de cierre de AD7. [Configuración CDK](../../infra/cdk/cdk.json) · [Reglas de corte y conciliación](../E3-saga-start-iam-y-corte-reintentos.md).
+- **Cuotas Standard.** AWS documenta 256 KiB de entrada o salida por tarea, estado o ejecución, hasta 25.000 eventos por historial y retención predeterminada de 90 días tras el cierre. `StartExecution` conserva la semántica de identidad por nombre e input descrita en la decisión, con restricción de reutilización del nombre durante 90 días. [Cuotas de Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/service-quotas.html) · [API StartExecution](https://docs.aws.amazon.com/step-functions/latest/apireference/API_StartExecution.html).
+
 ## Consecuencias y tradeoffs
 
 La decisión privilegia recuperación, trazabilidad y compensación explícita sobre una solución más simple. Introduce recursos, permisos, costos por transición y una tabla de correlación adicional. Las Lambdas pueden ejecutarse más de una vez, por lo que cada tarea debe conservar la misma identidad económica e `Idempotency-Key`. También requiere límites explícitos en cada espera: los callbacks con task token no tienen un timeout útil por defecto para este caso.
+
+Mantener dos registros de estado exige reconciliarlos. El historial de AWS permite diagnosticar una espera o un fallo, mientras PostgreSQL determina si la reserva se consumió o se liberó. Ante un resultado incierto de Wallet, conservar el `HOLD` protege de una liberación prematura y puede prolongar la retención de energía después del cierre. En la muestra se liberaron 39 reservas tras cierres tardíos y quedaron 47 `HOLD` con ejecuciones ya fallidas en AWS.
 
 No se modifica la autoridad de la Wallet ni el ledger local. El resultado económico seguirá viniendo de los eventos y la conciliación; Step Functions coordina el proceso, no transforma un `202` en una liquidación.
 

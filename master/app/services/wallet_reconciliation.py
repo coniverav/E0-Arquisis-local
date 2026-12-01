@@ -38,11 +38,24 @@ from app.models import (
     WalletStatementEntry,
 )
 from app.services.wallet_client import WalletClient, WalletError, WalletStatementPage
-from app.services.wallet_observability import record_wallet_reconciliation
+from app.services.wallet_observability import (
+    record_wallet_reconciliation,
+    record_wallet_reconciliation_failure,
+)
 
 logger = logging.getLogger(__name__)
 
 _last_tick_monotonic: float | None = None
+_force_incremental_after_full_scan_failure = False
+
+
+class StatementPageLimitError(WalletError):
+    """El statement no terminó dentro del presupuesto seguro de páginas."""
+
+    def __init__(self, *, max_pages: int, full_scan: bool):
+        super().__init__("GET /statement excedió el máximo de páginas")
+        self.max_pages = max_pages
+        self.full_scan = full_scan
 
 
 def _parse_instant(value: Any) -> Optional[datetime]:
@@ -91,7 +104,7 @@ async def fetch_statement_entries(
             raise WalletError("GET /statement repitió el mismo nextCursor")
         seen_cursors.add(cursor)
 
-    raise WalletError("GET /statement excedió el máximo de páginas")
+    raise StatementPageLimitError(max_pages=max_pages, full_scan=True)
 
 
 async def fetch_incremental_statement_entries(
@@ -127,7 +140,7 @@ async def fetch_incremental_statement_entries(
         seen_cursors.add(cursor)
         if not full_scan and known_pages >= overlap_pages:
             return entries, False, page_number
-    raise WalletError("GET /statement excedió el máximo de páginas")
+    raise StatementPageLimitError(max_pages=max_pages, full_scan=full_scan)
 
 
 def store_statement_entries(
@@ -379,6 +392,7 @@ async def reconcile_wallet(
     client: Optional[WalletClient] = None,
     cycle_id: Optional[str] = None,
     now: Optional[datetime] = None,
+    force_incremental: bool = False,
 ) -> WalletReconciliation:
     """Compara ledger local y wallet, persiste snapshot, asientos y reporte."""
 
@@ -406,10 +420,17 @@ async def reconcile_wallet(
     # 2. Un barrido completo inicial y cada diez reconciliaciones recupera
     # inserciones antiguas; los demás leen la cabeza con solapamiento.
     prior_reports = session.exec(select(func.count(WalletReconciliation.id))).one()
-    full_scan = prior_reports % 10 == 0
-    entries, statement_complete, pages = await fetch_incremental_statement_entries(
-        wallet_client, session, full_scan=full_scan,
-    )
+    full_scan = prior_reports % 10 == 0 and not force_incremental
+    try:
+        entries, statement_complete, pages = await fetch_incremental_statement_entries(
+            wallet_client, session, full_scan=full_scan,
+        )
+    except (WalletError, OSError) as exc:
+        # El tick necesita distinguir una falla durante el barrido exhaustivo
+        # de una falla previa (por ejemplo, GET /balance). No se persiste la
+        # evidencia parcial ni se cambia la clasificación contable.
+        exc.reconciliation_full_scan = full_scan
+        raise
     new_entries = store_statement_entries(session, entries, now=current)
 
     # 3. Comparación contra el último saldo derivado de eventos.
@@ -432,6 +453,7 @@ async def reconcile_wallet(
         "statement_entries_new": new_entries,
         "statement_pages": pages,
         "statement_full_scan": full_scan,
+        "statement_full_scan_deferred": force_incremental,
         "statement_complete": statement_complete,
         "cycle_id": target_cycle,
         "local_evidence": local_evidence,
@@ -568,7 +590,7 @@ async def reconcile_wallet_tick(
     no está disponible (el tick nunca tumba al scheduler).
     """
 
-    global _last_tick_monotonic
+    global _last_tick_monotonic, _force_incremental_after_full_scan_failure
 
     interval = (
         WALLET_RECONCILE_INTERVAL_SECONDS
@@ -583,13 +605,56 @@ async def reconcile_wallet_tick(
     _last_tick_monotonic = current_tick
     try:
         with Session(engine) as session:
-            return await reconcile_wallet(session, client=client, now=now)
+            report = await reconcile_wallet(
+                session,
+                client=client,
+                now=now,
+                force_incremental=_force_incremental_after_full_scan_failure,
+            )
+        _force_incremental_after_full_scan_failure = False
+        return report
+    except StatementPageLimitError as exc:
+        if exc.full_scan:
+            # Si el recuento de reportes cae justo en el turno de full scan,
+            # el fallo no puede persistir progreso. El siguiente tick usa el
+            # solapamiento incremental existente y, tras completarlo, vuelve
+            # a la cadencia normal de revisiones exhaustivas.
+            _force_incremental_after_full_scan_failure = True
+        record_wallet_reconciliation_failure(
+            reason="STATEMENT_PAGE_LIMIT",
+            full_scan=exc.full_scan,
+            pages=exc.max_pages,
+        )
+        logger.warning("Conciliación wallet no disponible: %s", exc)
+        return None
     except (WalletError, OSError) as exc:
+        failed_full_scan = bool(
+            getattr(exc, "reconciliation_full_scan", False)
+        )
+        if failed_full_scan:
+            _force_incremental_after_full_scan_failure = True
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, int) and retry_after > interval:
             _last_tick_monotonic = current_tick + retry_after - interval
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 429:
+            reason = "WALLET_RATE_LIMIT"
+        elif status_code in {502, 503, 504}:
+            reason = "WALLET_TRANSIENT_HTTP"
+        elif status_code is not None:
+            reason = "WALLET_HTTP_ERROR"
+        elif isinstance(exc, OSError):
+            reason = "WALLET_NETWORK_ERROR"
+        else:
+            reason = "WALLET_INVALID_RESPONSE"
+        record_wallet_reconciliation_failure(
+            reason=reason,
+            full_scan=failed_full_scan,
+            status_code=status_code,
+        )
         logger.warning("Conciliación wallet no disponible: %s", exc)
         return None
     except Exception:
+        record_wallet_reconciliation_failure(reason="UNEXPECTED_ERROR")
         logger.exception("Error inesperado en la conciliación wallet")
         return None

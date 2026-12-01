@@ -123,6 +123,31 @@ def test_reconciliation_event_distinguishes_divergence_without_payload():
     assert kwargs["application"] is agent.application.return_value
 
 
+def test_incomplete_reconciliation_is_observed_without_divergence():
+    from app.services import wallet_observability as obs
+    from unittest.mock import MagicMock
+
+    agent = MagicMock()
+    with patch.object(obs, "nr_agent", agent):
+        obs.record_wallet_reconciliation_failure(
+            reason="STATEMENT_PAGE_LIMIT",
+            full_scan=True,
+            pages=100,
+        )
+
+    args, kwargs = agent.record_custom_event.call_args
+    assert args[0] == "EnergySharkLedgerReconciliation"
+    assert args[1] == {
+        "status": "INCOMPLETE",
+        "isDivergent": False,
+        "evidenceSufficient": False,
+        "failureReason": "STATEMENT_PAGE_LIMIT",
+        "fullScan": True,
+        "statementPages": 100,
+    }
+    assert kwargs["application"] is agent.application.return_value
+
+
 def test_scheduler_registers_newrelic_application(monkeypatch):
     from app.services import wallet_observability as obs
     from unittest.mock import MagicMock

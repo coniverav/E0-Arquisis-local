@@ -98,6 +98,22 @@ WHERE status = 'DIVERGENT' AND evidenceSufficient = true FACET cycleId
 Umbral: al menos un evento durante 2 minutos. No alertar por `MATCH`,
 `EXPLAINED` ni `NO_LOCAL_BASELINE`. Objetivo de detección: 2 minutos.
 
+Los intentos que no logran reunir evidencia completa se publican como
+`status = 'INCOMPLETE'`, `isDivergent = false` y
+`evidenceSufficient = false`. Deben observarse por separado, sin mezclarlos
+con una divergencia contable:
+
+```sql
+FROM EnergySharkLedgerReconciliation SELECT count(*)
+WHERE status = 'INCOMPLETE' FACET failureReason, fullScan
+```
+
+Si un barrido completo supera el presupuesto de 100 páginas o falla por un
+error transitorio de Wallet, no se guarda evidencia parcial. El siguiente
+tick usa el solapamiento incremental para recuperar progreso y luego vuelve a
+la cadencia normal de barridos completos. Reiniciar el Scheduler puede causar
+un nuevo intento exhaustivo, pero no modifica datos históricos ni saldos.
+
 Prueba segura: ejecutar la conciliación con Wallet fake y una diferencia local
 en PostgreSQL temporal; luego ejecutar un caso `MATCH` para comprobar el cierre.
 

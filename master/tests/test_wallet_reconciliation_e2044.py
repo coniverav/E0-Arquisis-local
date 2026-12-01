@@ -314,6 +314,11 @@ def test_statement_page_limit_and_repeated_cursor_are_reported():
 
 def test_page_limit_does_not_persist_partial_reconciliation(monkeypatch):
     monkeypatch.setattr(wallet_reconciliation, "_last_tick_monotonic", None)
+    monkeypatch.setattr(
+        wallet_reconciliation,
+        "_force_incremental_after_full_scan_failure",
+        False,
+    )
 
     class EndlessWallet:
         def __init__(self):
@@ -337,6 +342,101 @@ def test_page_limit_does_not_persist_partial_reconciliation(monkeypatch):
     with Session(engine) as session:
         assert session.exec(select(WalletReconciliation)).all() == []
         assert session.exec(select(WalletBalanceSnapshot)).all() == []
+
+
+def test_page_limit_defers_full_scan_and_next_tick_makes_progress(monkeypatch):
+    monkeypatch.setattr(wallet_reconciliation, "_last_tick_monotonic", None)
+    monkeypatch.setattr(
+        wallet_reconciliation,
+        "_force_incremental_after_full_scan_failure",
+        False,
+    )
+    failure = patch.object(
+        wallet_reconciliation,
+        "record_wallet_reconciliation_failure",
+    )
+
+    class LongHistoryThenHead:
+        def __init__(self):
+            self.pages = 0
+
+        async def get_balance(self):
+            return _balance()
+
+        async def get_statement(self, cycle_id=None, cursor=None):
+            self.pages += 1
+            if self.pages <= 100:
+                return WalletStatementPage(
+                    entries=[], next_cursor=f"historic-{self.pages}"
+                )
+            return WalletStatementPage(entries=[], next_cursor=None)
+
+    client = LongHistoryThenHead()
+    with failure as observed_failure:
+        first = asyncio.run(
+            reconcile_wallet_tick(interval_seconds=0, client=client, now=NOW)
+        )
+        second = asyncio.run(
+            reconcile_wallet_tick(interval_seconds=0, client=client, now=NOW)
+        )
+
+    assert first is None
+    assert second is not None
+    assert second.explanation["statement_full_scan"] is False
+    assert second.explanation["statement_full_scan_deferred"] is True
+    assert client.pages == 101
+    observed_failure.assert_called_once_with(
+        reason="STATEMENT_PAGE_LIMIT",
+        full_scan=True,
+        pages=100,
+    )
+    with Session(engine) as session:
+        assert len(session.exec(select(WalletReconciliation)).all()) == 1
+        assert len(session.exec(select(WalletBalanceSnapshot)).all()) == 1
+
+
+def test_transient_statement_failure_also_defers_full_scan(monkeypatch):
+    monkeypatch.setattr(wallet_reconciliation, "_last_tick_monotonic", None)
+    monkeypatch.setattr(
+        wallet_reconciliation,
+        "_force_incremental_after_full_scan_failure",
+        False,
+    )
+
+    class TransientThenHealthy:
+        def __init__(self):
+            self.calls = 0
+
+        async def get_balance(self):
+            return _balance()
+
+        async def get_statement(self, cycle_id=None, cursor=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise WalletError("bad gateway", status_code=502)
+            return WalletStatementPage(entries=[], next_cursor=None)
+
+    client = TransientThenHealthy()
+    with patch.object(
+        wallet_reconciliation,
+        "record_wallet_reconciliation_failure",
+    ) as observed_failure:
+        first = asyncio.run(
+            reconcile_wallet_tick(interval_seconds=0, client=client, now=NOW)
+        )
+        second = asyncio.run(
+            reconcile_wallet_tick(interval_seconds=0, client=client, now=NOW)
+        )
+
+    assert first is None
+    assert second is not None
+    assert second.explanation["statement_full_scan"] is False
+    assert second.explanation["statement_full_scan_deferred"] is True
+    observed_failure.assert_called_once_with(
+        reason="WALLET_TRANSIENT_HTTP",
+        full_scan=True,
+        status_code=502,
+    )
 
 
 def test_reconcile_tick_respects_wallet_retry_after(monkeypatch):

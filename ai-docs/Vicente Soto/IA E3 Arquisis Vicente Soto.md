@@ -473,3 +473,23 @@ Las pruebas cubren más de veinte intentos RabbitMQ, filas históricas con `expi
 La documentación productiva deja el relay `E3_SAGA_OUTBOX_RELAY_ENABLED` desactivado mientras se actualizan Connector, Master/Master2 e IAM mediante un change set exclusivo de `EnergySharkProd-Sagas`. Sólo después se reactiva el relay; las ocho intenciones observadas deben consultar `DescribeExecution` y no iniciar operaciones antiguas. No se codificaron IDs productivos ni se accedió a AWS, Wallet, RabbitMQ o la base de producción.
 
 La PR Backend **#159** fue actualizada en la misma rama con el commit `099d532`. El AI log se mantuvo en su rama documental independiente.
+
+---
+
+# Alertas y runbooks de observabilidad E3
+
+### Prompt relevante
+
+> "En base a tu auditoría de observabilidad E3, implementa únicamente los cambios fundamentales para cumplir RNF01 y RDOC04. Reutiliza la instrumentación existente para latencia Wallet, consumidores City/Market, divergencia del ledger, sagas y Outbox; completa la correlación AWS, documenta la configuración manual de New Relic y crea cinco runbooks. Mantén una única PR técnica y documental, sin acceder a producción ni configurar servicios externos."
+
+### Resumen de la respuesta y utilidad
+
+Se completaron las señales mínimas reutilizando los componentes existentes. El cliente Wallet de las Lambdas ahora emite a CloudWatch logs JSON seguros con endpoint categorizado, latencia, resultado, intento e identificadores de correlación disponibles, sin registrar API keys, cuerpos ni IDs dentro de la ruta. El Connector añade un heartbeat periódico para City usando el mismo ciclo de vida que Market, de modo que New Relic pueda distinguir desconexión de ausencia de mensajes.
+
+La conciliación Wallet publica `EnergySharkLedgerReconciliation` solamente después del commit y conserva sin cambios la clasificación económica existente. El Scheduler, como único emisor periódico, consulta en modo de solo lectura las sagas Seller/Buyer abiertas después del plazo y el Outbox despachable por `BROKER` y `STEP_FUNCTIONS`. Publica conteo y antigüedad, incluyendo cero para que una condición pueda recuperarse, y una falla del agente no interrumpe el procesamiento de negocio.
+
+Se documentaron consultas NRQL compatibles con los eventos implementados, el cálculo pendiente de baselines reales, umbrales propuestos, objetivos de detección, integración CloudWatch/New Relic, workflow, pruebas controladas y evidencia necesaria. Un segundo documento contiene cinco runbooks operativos con significado, primer diagnóstico, acción segura, correlación, escalamiento y condición de resolución. La configuración externa sigue pendiente: la PR no crea condiciones, workflows ni destinos en New Relic y no afirma que RNF01 esté acreditado antes de probar las notificaciones.
+
+La validación local aprobó **807 pruebas de Master más 3 subtests** sobre PostgreSQL temporal aislado, **207 pruebas de Connector más 12 subtests** y **191 pruebas CDK/Lambda**. Las pruebas focalizadas aprobaron 38 casos de Master, 11 de Connector y 26 de Lambda Wallet; la conciliación se repitió después del último aislamiento defensivo y aprobó 22 casos. La síntesis aislada generó únicamente `EnergySharkProd-Sagas` con los 75 recursos actuales de `develop`, sin modificar constructs ni logical IDs. El contenedor PostgreSQL temporal fue eliminado al finalizar.
+
+El cambio quedó en la PR Backend **#161**, commit `281ddd5`. No se modificaron migraciones, IAM, protocolo, lógica económica ni garantías del Outbox. Para desplegarlo se deben reconstruir Connector, Cycle Scheduler y el asset de las Lambdas; luego corresponde configurar y probar manualmente las cinco alertas y su canal en New Relic.

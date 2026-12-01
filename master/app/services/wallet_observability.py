@@ -115,7 +115,47 @@ def record_wallet_reconciliation(report: Any) -> None:
                 application=nr_agent.application(),
             )
         except Exception:
-            logger.debug("No fue posible enviar conciliación a New Relic")
+            logger.warning(
+                "No fue posible enviar conciliación a New Relic",
+                exc_info=True,
+            )
+
+
+def record_wallet_reconciliation_failure(
+    *,
+    reason: str,
+    full_scan: bool | None = None,
+    pages: int | None = None,
+    status_code: int | None = None,
+) -> None:
+    """Observa un intento incompleto sin convertirlo en divergencia contable."""
+    attrs: dict[str, Any] = {
+        "status": "INCOMPLETE",
+        "isDivergent": False,
+        "evidenceSufficient": False,
+        "failureReason": reason,
+    }
+    if full_scan is not None:
+        attrs["fullScan"] = full_scan
+    if pages is not None:
+        attrs["statementPages"] = pages
+    if status_code is not None:
+        attrs["statusCode"] = status_code
+    logger.warning(
+        "wallet_reconciliation_incomplete %s",
+        " ".join(f"{key}={value}" for key, value in attrs.items()),
+    )
+    if nr_agent is not None:
+        try:
+            nr_agent.record_custom_event(
+                "EnergySharkLedgerReconciliation", attrs,
+                application=nr_agent.application(),
+            )
+        except Exception:
+            logger.warning(
+                "No fue posible enviar intento de conciliación a New Relic",
+                exc_info=True,
+            )
 
 
 class ObservedWalletAsyncClient(httpx.AsyncClient):

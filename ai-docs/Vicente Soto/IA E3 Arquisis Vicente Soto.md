@@ -449,3 +449,27 @@ Connector valida rol, ejecución, idpk, `swapId`, tipo de espera, tipo de evento
 Las pruebas nuevas cubren propuesta, terminal, HTTP 202 no terminal, eventos tempranos, duplicados, orden invertido, token antiguo, correlación inválida, expiración, recuperación de lease y fencing. Aprobaron **19/19 pruebas focalizadas Seller/Buyer**, **797/797 pruebas de Master más 3 subtests**, **204/204 pruebas de Connector más 12 subtests** y **189/189 pruebas CDK/Lambda**. La síntesis offline de `EnergySharkProd-Sagas` mantuvo **76 recursos**. La primera corrida extensa se descartó porque dos runners huérfanos compartieron la misma base temporal y produjeron deadlocks; después de eliminarlos, la repetición aislada fue completamente exitosa.
 
 El cambio técnico quedó en la rama `fix/e3-seller-saga-callbacks`, commit local `ea20b96`. No se accedió a producción ni se ejecutaron operaciones Wallet, RabbitMQ o AWS. Para actualizar producción se requieren nuevas imágenes de Master y Connector y una nueva versión/alias de la máquina Seller; no se necesita migración, cambio IAM ni modificación de secretos. El hecho de que los siete flags estén activos en producción proviene del contexto operacional entregado y no fue verificado directamente por el asistente.
+
+---
+
+# IAM y reconciliación segura de inicios de saga vencidos
+
+### Prompt relevante
+
+> "Implementa las correcciones identificadas en tu auditoría de la PR #159. Trabaja directamente sobre la rama remota de esa PR. Utiliza exclusivamente los ARN base Seller y Buyer restringiendo el alias live; conserva el outbox RabbitMQ; impide iniciar ejecuciones fuera de plazo, consulta el ARN determinista con DescribeExecution y resuelve económicamente sólo cuando exista evidencia suficiente. Agrega regresiones Seller/Buyer, ejecuta las suites completas y actualiza la documentación."
+
+### Resumen de la respuesta y utilidad
+
+Se corrigió el permiso `StartExecution` en `SagasStack`: la política utiliza solamente los ARN base de las máquinas administradas y exige `states:StateMachineQualifier=live`, mientras Connector continúa invocando los alias `:live`. Se retiraron los cambios de `ExistingInfrastructureStack`, porque duplicaban permisos fuera del stack que administra el instance profile productivo.
+
+La revisión confirmó que terminalizar por `attempt_count` era inseguro y además había introducido una regresión global para RabbitMQ. Se eliminó ese corte: las filas `BROKER` conservan entrega al menos una vez, ordenamiento, lease, envelope e identidad sin un máximo global de reintentos. `SAGA_START` tampoco termina por cantidad de intentos.
+
+La vigencia de cada inicio ahora usa el plazo más estricto entre `SagaExecution.timeout_at`, `OutboundMessage.expires_at`, cierre comercial más 60 segundos y expiración del swap. Incluso un inicio con `expires_at` vencido se reclama exclusivamente para reconciliarlo; Connector nunca vuelve a llamar `StartExecution` fuera del plazo. En su lugar calcula el ARN determinista y ejecuta `DescribeExecution`.
+
+Si AWS conoce la ejecución, Master recupera su ARN y estado sin reabrir una saga terminal. Un timeout, denegación o respuesta ambigua conserva la intención y cualquier reserva. Sólo dos respuestas `ExecutionDoesNotExist` separadas por un backoff durable permiten continuar, y aun entonces se exige que no exista task token, ARN ni evidencia de una llamada Wallet. La resolución Seller y Buyer es transaccional e idempotente: cierra saga, swap, bid y outbox; Seller libera el `HOLD` mediante el mecanismo de dominio existente, sin modificar `remaining` ni crear movimientos artificiales de ledger.
+
+Las pruebas cubren más de veinte intentos RabbitMQ, filas históricas con `expires_at=NULL`, ejecución AWS existente tras perder la respuesta, respuestas ambiguas, fencing, Seller, Buyer, liberación segura de `HOLD`, ausencia de efectos económicos duplicados y compatibilidad con los callbacks Seller corregidos anteriormente. Aprobaron **805/805 pruebas de Master más 3 subtests**, **206/206 pruebas de Connector más 12 subtests** y **190/190 pruebas CDK/Lambda**. La síntesis aislada mantuvo **76 recursos**, 13 Lambdas sin concurrencia reservada y la condición IAM exacta para `live`; `git diff --check` también pasó.
+
+La documentación productiva deja el relay `E3_SAGA_OUTBOX_RELAY_ENABLED` desactivado mientras se actualizan Connector, Master/Master2 e IAM mediante un change set exclusivo de `EnergySharkProd-Sagas`. Sólo después se reactiva el relay; las ocho intenciones observadas deben consultar `DescribeExecution` y no iniciar operaciones antiguas. No se codificaron IDs productivos ni se accedió a AWS, Wallet, RabbitMQ o la base de producción.
+
+La PR Backend **#159** fue actualizada en la misma rama con el commit `099d532`. El AI log se mantuvo en su rama documental independiente.

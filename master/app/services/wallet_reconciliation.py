@@ -36,6 +36,7 @@ from app.models import (
     WalletBalanceSnapshot,
     WalletReconciliation,
     WalletStatementEntry,
+    WalletStatementSyncState,
 )
 from app.services.wallet_client import WalletClient, WalletError, WalletStatementPage
 from app.services.wallet_observability import (
@@ -46,16 +47,30 @@ from app.services.wallet_observability import (
 logger = logging.getLogger(__name__)
 
 _last_tick_monotonic: float | None = None
-_force_incremental_after_full_scan_failure = False
+STATEMENT_SYNC_PAGES_PER_TICK = 25
 
 
 class StatementPageLimitError(WalletError):
     """El statement no terminó dentro del presupuesto seguro de páginas."""
 
-    def __init__(self, *, max_pages: int, full_scan: bool):
+    def __init__(self, *, max_pages: int, full_scan: bool,
+                 entries: list[dict[str, Any]] | None = None,
+                 next_cursor: str | None = None):
         super().__init__("GET /statement excedió el máximo de páginas")
         self.max_pages = max_pages
         self.full_scan = full_scan
+        self.entries = entries or []
+        self.next_cursor = next_cursor
+
+
+class StatementBackfillInProgress(WalletError):
+    """Un chunk quedó confirmado, pero aún no existe evidencia completa."""
+
+    def __init__(self, *, full_scan: bool, pages: int, entries: int):
+        super().__init__("GET /statement continúa en un próximo tick")
+        self.full_scan = full_scan
+        self.pages = pages
+        self.entries = entries
 
 
 def _parse_instant(value: Any) -> Optional[datetime]:
@@ -104,7 +119,12 @@ async def fetch_statement_entries(
             raise WalletError("GET /statement repitió el mismo nextCursor")
         seen_cursors.add(cursor)
 
-    raise StatementPageLimitError(max_pages=max_pages, full_scan=True)
+    raise StatementPageLimitError(
+        max_pages=max_pages,
+        full_scan=True,
+        entries=entries,
+        next_cursor=cursor,
+    )
 
 
 async def fetch_incremental_statement_entries(
@@ -114,15 +134,18 @@ async def fetch_incremental_statement_entries(
     full_scan: bool,
     max_pages: int = 100,
     overlap_pages: int = 2,
+    start_cursor: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool, int]:
-    """Lee desde la cabeza; nunca guarda un cursor opaco entre ejecuciones.
+    """Lee un tramo desde la cabeza o desde un checkpoint temporal.
 
     Una revisión completa periódica recupera asientos insertados detrás del
-    solapamiento. Si excede el presupuesto, falla sin declarar un MATCH.
+    solapamiento. Si excede el presupuesto, entrega el cursor al orquestador;
+    sólo la tabla de sincronización lo conserva mientras el backfill está
+    activo y nunca se usa por sí solo como evidencia de conciliación.
     """
     entries: list[dict[str, Any]] = []
-    cursor: str | None = None
-    seen_cursors: set[str] = set()
+    cursor = start_cursor
+    seen_cursors: set[str] = {start_cursor} if start_cursor else set()
     known_pages = 0
     for page_number in range(1, max_pages + 1):
         page = await client.get_statement(cursor=cursor)
@@ -140,7 +163,12 @@ async def fetch_incremental_statement_entries(
         seen_cursors.add(cursor)
         if not full_scan and known_pages >= overlap_pages:
             return entries, False, page_number
-    raise StatementPageLimitError(max_pages=max_pages, full_scan=full_scan)
+    raise StatementPageLimitError(
+        max_pages=max_pages,
+        full_scan=full_scan,
+        entries=entries,
+        next_cursor=cursor,
+    )
 
 
 def store_statement_entries(
@@ -392,7 +420,6 @@ async def reconcile_wallet(
     client: Optional[WalletClient] = None,
     cycle_id: Optional[str] = None,
     now: Optional[datetime] = None,
-    force_incremental: bool = False,
 ) -> WalletReconciliation:
     """Compara ledger local y wallet, persiste snapshot, asientos y reporte."""
 
@@ -403,7 +430,105 @@ async def reconcile_wallet(
     official_as_of = _parse_instant(balance.timestamp)
     wallet_as_of = official_as_of or current
 
-    # 1. Snapshot oficial (REST_SYNC). La wallet manda.
+    # 1. Un barrido completo inicial y cada diez reconciliaciones recupera
+    # inserciones antiguas; los demás leen la cabeza con solapamiento.
+    sync_state = session.exec(
+        select(WalletStatementSyncState)
+        .where(WalletStatementSyncState.singleton_id == 1)
+        .with_for_update()
+    ).first()
+    prior_reports = session.exec(select(func.count(WalletReconciliation.id))).one()
+    if sync_state is None:
+        phase = "BACKFILL" if prior_reports % 10 == 0 else "VERIFY_HEAD"
+        full_scan = phase == "BACKFILL"
+        start_cursor = None
+        origin_full_scan = full_scan
+    else:
+        phase = sync_state.phase
+        full_scan = phase == "BACKFILL"
+        start_cursor = sync_state.next_cursor
+        origin_full_scan = sync_state.full_scan
+
+    try:
+        entries, statement_complete, pages = await fetch_incremental_statement_entries(
+            wallet_client,
+            session,
+            full_scan=full_scan,
+            max_pages=STATEMENT_SYNC_PAGES_PER_TICK,
+            start_cursor=start_cursor,
+        )
+    except StatementPageLimitError as exc:
+        new_entries = store_statement_entries(session, exc.entries, now=current)
+        if sync_state is None:
+            sync_state = WalletStatementSyncState(
+                singleton_id=1,
+                phase=phase,
+                next_cursor=exc.next_cursor,
+                full_scan=origin_full_scan,
+                pages_processed=exc.max_pages,
+                entries_seen=len(exc.entries),
+                entries_persisted=new_entries,
+                started_at=current,
+                updated_at=current,
+            )
+        else:
+            sync_state.next_cursor = exc.next_cursor
+            sync_state.pages_processed += exc.max_pages
+            sync_state.entries_seen += len(exc.entries)
+            sync_state.entries_persisted += new_entries
+            sync_state.updated_at = current
+        session.add(sync_state)
+        session.commit()
+        raise StatementBackfillInProgress(
+            full_scan=origin_full_scan,
+            pages=sync_state.pages_processed,
+            entries=sync_state.entries_persisted,
+        ) from None
+    except (WalletError, OSError) as exc:
+        # Un cursor opaco inválido reinicia el backfill desde la cabeza. Los
+        # asientos confirmados permanecen deduplicados por entryId.
+        if sync_state is not None and getattr(exc, "status_code", None) in {
+            400, 404, 422,
+        }:
+            session.delete(sync_state)
+            session.commit()
+            logger.warning("Checkpoint de statement inválido; se reiniciará")
+        exc.reconciliation_full_scan = origin_full_scan
+        raise
+    new_entries = store_statement_entries(session, entries, now=current)
+
+    total_pages = pages
+    total_entries = len(entries)
+    total_new_entries = new_entries
+    sync_resumed = sync_state is not None
+    if sync_state is not None:
+        total_pages += sync_state.pages_processed
+        total_entries += sync_state.entries_seen
+        total_new_entries += sync_state.entries_persisted
+        if sync_state.phase == "BACKFILL":
+            # Tras alcanzar el final se vuelve a la cabeza: durante un
+            # backfill largo pueden haber aparecido asientos más recientes.
+            sync_state.phase = "VERIFY_HEAD"
+            sync_state.next_cursor = None
+            sync_state.pages_processed = total_pages
+            sync_state.entries_seen = total_entries
+            sync_state.entries_persisted = total_new_entries
+            sync_state.updated_at = current
+            session.add(sync_state)
+            session.commit()
+            raise StatementBackfillInProgress(
+                full_scan=sync_state.full_scan,
+                pages=total_pages,
+                entries=total_new_entries,
+            )
+
+        # Dos páginas conocidas conectan la cabeza actual con el backfill ya
+        # persistido. Sólo entonces se elimina el checkpoint junto al reporte.
+        statement_complete = statement_complete or sync_state.full_scan
+        session.delete(sync_state)
+
+    # 2. Snapshot oficial (REST_SYNC). La wallet manda. No se crea mientras
+    # el backfill siga incompleto.
     snapshot = WalletBalanceSnapshot(
         cycle_id=cycle_id,
         source="REST_SYNC",
@@ -416,22 +541,6 @@ async def reconcile_wallet(
         recorded_at=current,
     )
     session.add(snapshot)
-
-    # 2. Un barrido completo inicial y cada diez reconciliaciones recupera
-    # inserciones antiguas; los demás leen la cabeza con solapamiento.
-    prior_reports = session.exec(select(func.count(WalletReconciliation.id))).one()
-    full_scan = prior_reports % 10 == 0 and not force_incremental
-    try:
-        entries, statement_complete, pages = await fetch_incremental_statement_entries(
-            wallet_client, session, full_scan=full_scan,
-        )
-    except (WalletError, OSError) as exc:
-        # El tick necesita distinguir una falla durante el barrido exhaustivo
-        # de una falla previa (por ejemplo, GET /balance). No se persiste la
-        # evidencia parcial ni se cambia la clasificación contable.
-        exc.reconciliation_full_scan = full_scan
-        raise
-    new_entries = store_statement_entries(session, entries, now=current)
 
     # 3. Comparación contra el último saldo derivado de eventos.
     baseline = _latest_event_snapshot(session, before=wallet_as_of)
@@ -449,11 +558,11 @@ async def reconcile_wallet(
         "city_id": CITY_ID,
         "authority": "wallet",
         "wallet_as_of": wallet_as_of.isoformat(),
-        "statement_entries_total": len(entries),
-        "statement_entries_new": new_entries,
-        "statement_pages": pages,
-        "statement_full_scan": full_scan,
-        "statement_full_scan_deferred": force_incremental,
+        "statement_entries_total": total_entries,
+        "statement_entries_new": total_new_entries,
+        "statement_pages": total_pages,
+        "statement_full_scan": origin_full_scan,
+        "statement_sync_resumed": sync_resumed,
         "statement_complete": statement_complete,
         "cycle_id": target_cycle,
         "local_evidence": local_evidence,
@@ -590,7 +699,7 @@ async def reconcile_wallet_tick(
     no está disponible (el tick nunca tumba al scheduler).
     """
 
-    global _last_tick_monotonic, _force_incremental_after_full_scan_failure
+    global _last_tick_monotonic
 
     interval = (
         WALLET_RECONCILE_INTERVAL_SECONDS
@@ -609,30 +718,24 @@ async def reconcile_wallet_tick(
                 session,
                 client=client,
                 now=now,
-                force_incremental=_force_incremental_after_full_scan_failure,
             )
-        _force_incremental_after_full_scan_failure = False
         return report
-    except StatementPageLimitError as exc:
-        if exc.full_scan:
-            # Si el recuento de reportes cae justo en el turno de full scan,
-            # el fallo no puede persistir progreso. El siguiente tick usa el
-            # solapamiento incremental existente y, tras completarlo, vuelve
-            # a la cadencia normal de revisiones exhaustivas.
-            _force_incremental_after_full_scan_failure = True
+    except StatementBackfillInProgress as exc:
         record_wallet_reconciliation_failure(
-            reason="STATEMENT_PAGE_LIMIT",
+            reason="STATEMENT_BACKFILL_PROGRESS",
             full_scan=exc.full_scan,
-            pages=exc.max_pages,
+            pages=exc.pages,
         )
-        logger.warning("Conciliación wallet no disponible: %s", exc)
+        logger.info(
+            "Conciliación wallet en backfill: pages=%s entries=%s",
+            exc.pages,
+            exc.entries,
+        )
         return None
     except (WalletError, OSError) as exc:
         failed_full_scan = bool(
             getattr(exc, "reconciliation_full_scan", False)
         )
-        if failed_full_scan:
-            _force_incremental_after_full_scan_failure = True
         retry_after = getattr(exc, "retry_after", None)
         if isinstance(retry_after, int) and retry_after > interval:
             _last_tick_monotonic = current_tick + retry_after - interval

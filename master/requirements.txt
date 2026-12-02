@@ -10,3 +10,6 @@ PyJWT>=2.8,<3
 pytest>=8,<10
 jsonschema[format]>=4.22,<5
 newrelic==13.6.1
+aio-pika>=9.4,<10
+boto3>=1.35,<2
+pamqp>=3.3,<4
